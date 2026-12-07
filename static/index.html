@@ -1,0 +1,392 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Ana — AI Voice Agent Studio</title>
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Cdefs%3E%3ClinearGradient id='g' x1='0' y1='0' x2='1' y2='1'%3E%3Cstop offset='0%25' stop-color='%237c3aed'/%3E%3Cstop offset='100%25' stop-color='%232563eb'/%3E%3C/linearGradient%3E%3C/defs%3E%3Ccircle cx='32' cy='32' r='30' fill='url(%23g)'/%3E%3Ctext x='32' y='43' font-size='32' font-weight='700' text-anchor='middle' fill='white' font-family='sans-serif'%3EA%3C/text%3E%3C/svg%3E" />
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500&family=Plus+Jakarta+Sans:wght@400;500;600;700;800&display=swap" rel="stylesheet" />
+  <link rel="stylesheet" href="/static/styles.css" />
+</head>
+<body>
+  <div class="cyber-backdrop" aria-hidden="true"></div>
+
+  <div class="studio-shell">
+    <!-- TOP MICRO HEADER (RESUME | 2028 style) -->
+    <header class="micro-topbar">
+      <div class="micro-title">
+        <span>VOICE AGENT</span>
+        <span class="micro-sep">|</span>
+        <span>2026</span>
+      </div>
+      <div class="micro-line"></div>
+      <div class="micro-right-tag">LOCALHOST STUDIO</div>
+    </header>
+
+    <!-- TOP NOTCHED HERO CARD -->
+    <section class="hero-wrapper">
+      <div class="hero-tab-notch" aria-hidden="true">
+        <span class="orb-dot"></span>
+        <span class="orb-dot"></span>
+        <span class="orb-dot"></span>
+      </div>
+      <span class="sparkle sparkle-hero" aria-hidden="true">✦</span>
+
+      <div class="hero-card">
+        <!-- Stylized Holographic Portrait Frame -->
+        <div class="portrait-frame" id="anaAvatar">
+          <div class="portrait-glow"></div>
+          <svg class="portrait-svg" viewBox="0 0 220 260" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
+            <defs>
+              <linearGradient id="holoBody" x1="0%" y1="0%" x2="100%" y2="100%">
+                <stop offset="0%" stop-color="#c4b5fd" stop-opacity="0.95" />
+                <stop offset="50%" stop-color="#818cf8" stop-opacity="0.85" />
+                <stop offset="100%" stop-color="#38bdf8" stop-opacity="0.7" />
+              </linearGradient>
+              <linearGradient id="holoGlass" x1="0%" y1="0%" x2="100%" y2="0%">
+                <stop offset="0%" stop-color="#f472b6" stop-opacity="0.85" />
+                <stop offset="100%" stop-color="#a78bfa" stop-opacity="0.9" />
+              </linearGradient>
+              <linearGradient id="waveShade" x1="0%" y1="0%" x2="0%" y2="100%">
+                <stop offset="0%" stop-color="#a855f7" stop-opacity="0.05" />
+                <stop offset="100%" stop-color="#1e1b4b" stop-opacity="0.92" />
+              </linearGradient>
+            </defs>
+            <!-- Soft halo -->
+            <circle cx="110" cy="96" r="64" fill="url(#holoBody)" opacity="0.14" />
+            <!-- Hair silhouette -->
+            <path d="M58 148 C54 88, 72 44, 110 44 C148 44, 166 88, 162 148 C154 128, 146 118, 140 112 C136 86, 126 74, 110 74 C94 74, 84 86, 80 112 C74 118, 66 128, 58 148 Z" fill="url(#holoBody)" opacity="0.52" />
+            <!-- Shoulders -->
+            <path d="M36 250 C42 192, 72 174, 110 174 C148 174, 178 192, 184 250 Z" fill="url(#holoBody)" opacity="0.48" />
+            <!-- Neck -->
+            <rect x="97" y="144" width="26" height="36" rx="12" fill="url(#holoBody)" opacity="0.72" />
+            <!-- Face -->
+            <ellipse cx="110" cy="108" rx="34" ry="43" fill="url(#holoBody)" opacity="0.88" />
+            <!-- Translucent cyber glasses -->
+            <rect x="78" y="96" width="27" height="16" rx="6" fill="none" stroke="url(#holoGlass)" stroke-width="2.6" />
+            <rect x="115" y="96" width="27" height="16" rx="6" fill="none" stroke="url(#holoGlass)" stroke-width="2.6" />
+            <line x1="105" y1="103" x2="115" y2="103" stroke="url(#holoGlass)" stroke-width="2.4" />
+            <!-- Glass refraction waves near bottom -->
+            <path d="M0 190 Q55 170 110 190 T220 190 L220 260 L0 260 Z" fill="url(#waveShade)" />
+            <path d="M0 206 Q55 188 110 206 T220 206" fill="none" stroke="#c4b5fd" stroke-opacity="0.35" stroke-width="1.5" />
+            <path d="M0 222 Q55 204 110 222 T220 222" fill="none" stroke="#818cf8" stroke-opacity="0.3" stroke-width="1.5" />
+          </svg>
+          <div class="portrait-badge">
+            <span id="avatarLetter">A</span>
+          </div>
+          <div class="pulse-ring"></div>
+          <div class="pulse-ring pulse-ring-2"></div>
+        </div>
+
+        <!-- Hero Info Column -->
+        <div class="hero-content">
+          <div class="hero-pill-row">
+            <div class="glass-pill role-pill" id="heroRolePill">AI VOICE ASSISTANT</div>
+            <button type="button" id="quickMicHeroBtn" class="icon-circle-btn" title="Start / Toggle Voice Mic">
+              <span>🎙️</span>
+            </button>
+          </div>
+
+          <h1 class="hero-name" id="heroNameDisplay">ANA</h1>
+
+          <p class="hero-bio" id="heroBioDisplay">
+            Speaking from IIST — Inform parents about their child's low attendance in college and speak with them politely regarding this.
+          </p>
+        </div>
+      </div>
+
+      <!-- Lower Notch Pill Row (matches WWW.REALLYGREATSITE.COM pill bar) -->
+      <div class="hero-subbar">
+        <div class="preset-pill-bar">
+          <span class="preset-globe">🌐</span>
+          <span class="preset-label">PRESETS:</span>
+          <button type="button" class="chip-btn highlight-chip" data-preset="iist">IIST</button>
+          <button type="button" class="chip-btn danger-chip" data-preset="custom">Custom</button>
+        </div>
+      </div>
+    </section>
+
+    <!-- MAIN TWO-COLUMN GLASS CARD (EDUCATION | WORK EXPERIENCE style) -->
+    <main class="main-glass-card">
+      <div class="main-columns">
+        <!-- LEFT COLUMN: AGENT CONFIGURATION TIMELINE -->
+        <section class="col-pane config-pane">
+          <div class="section-heading-row">
+            <h2 class="fading-heading">AGENT SETUP</h2>
+            <div class="dot-matrix" aria-hidden="true"></div>
+          </div>
+          <div class="hairline-divider"></div>
+
+          <form id="configForm" class="timeline-form">
+            <!-- Node 1: Identity & Language -->
+            <div class="timeline-step">
+              <div class="timeline-rail">
+                <span class="tl-node"></span>
+                <span class="tl-line"></span>
+              </div>
+              <div class="tl-body">
+                <div class="tl-title-row">
+                  <h3>Identity &amp; Origin</h3>
+                  <span class="tl-sub">Default: Ana</span>
+                </div>
+
+                <div class="field-grid-2">
+                  <div class="field">
+                    <label for="agentName">AI Name</label>
+                    <div class="input-with-btn">
+                      <input id="agentName" name="agentName" type="text" value="Ana" placeholder="Ana" required />
+                      <button type="button" id="resetNameBtn" class="mini-btn" title="Reset to Ana">Ana</button>
+                    </div>
+                  </div>
+                  <div class="field">
+                    <label for="speakingFrom">Where is she speaking from?</label>
+                    <input id="speakingFrom" name="speakingFrom" type="text" placeholder="e.g. IIST, Indore / City Clinic" />
+                  </div>
+                </div>
+
+                <div class="field">
+                  <label for="languageSelect">Conversation Language</label>
+                  <div class="segmented-control" role="group" aria-label="Conversation Language">
+                    <button type="button" class="seg-btn active" data-lang="auto">Auto (Mix)</button>
+                    <button type="button" class="seg-btn" data-lang="hinglish">Hinglish</button>
+                    <button type="button" class="seg-btn" data-lang="en">English</button>
+                  </div>
+                  <select id="languageSelect" name="languageSelect" class="sr-only-select" aria-hidden="true">
+                    <option value="auto">Auto (Mix)</option>
+                    <option value="hinglish">Hinglish</option>
+                    <option value="en">English</option>
+                  </select>
+                </div>
+              </div>
+            </div>
+
+            <!-- Node 2: Task & Talking Points -->
+            <div class="timeline-step">
+              <div class="timeline-rail">
+                <span class="tl-node"></span>
+                <span class="tl-line"></span>
+              </div>
+              <div class="tl-body">
+                <div class="tl-title-row">
+                  <h3>Mission &amp; Talking Points</h3>
+                  <span class="tl-sub">What to talk about</span>
+                </div>
+
+                <div class="field">
+                  <label for="taskPurpose">What should Ana do?</label>
+                  <textarea
+                    id="taskPurpose"
+                    name="taskPurpose"
+                    rows="2"
+                    placeholder="e.g. Parents ko call karke low attendance ke baare mein politely batana..."
+                  ></textarea>
+                </div>
+
+                <div class="field">
+                  <label for="newPointInput">Add Talking Points</label>
+                  <div class="add-point-row">
+                    <input id="newPointInput" name="newPointInput" type="text" placeholder="Type a point & press Enter..." />
+                    <button type="button" id="addPointBtn" class="glass-action-btn">+ Add</button>
+                  </div>
+                  <ul id="talkingPointsList" class="points-list"></ul>
+                </div>
+              </div>
+            </div>
+
+            <!-- Node 3: Opening Line & Voice Engine -->
+            <div class="timeline-step">
+              <div class="timeline-rail">
+                <span class="tl-node"></span>
+              </div>
+              <div class="tl-body">
+                <div class="tl-title-row">
+                  <h3>Greeting &amp; Voice</h3>
+                  <button type="button" id="autoGreetingBtn" class="link-btn">✨ Auto-generate</button>
+                </div>
+
+                <div class="field">
+                  <label for="openingLine">First Greeting</label>
+                  <textarea id="openingLine" name="openingLine" rows="2" placeholder="Leave blank to auto-generate..."></textarea>
+                </div>
+
+                <div class="field">
+                  <label for="extraInstructions">Extra Rules (Optional)</label>
+                  <textarea id="extraInstructions" name="extraInstructions" rows="2" placeholder="e.g. Friendly Hinglish mein short jawab do..."></textarea>
+                </div>
+
+                <div class="field-grid-3">
+                  <div class="field">
+                    <label for="toneSelect">Tone</label>
+                    <select id="toneSelect" name="toneSelect">
+                      <option value="Friendly, polite, natural, and conversational">Friendly</option>
+                      <option value="Professional, clear, and respectful">Professional</option>
+                      <option value="Warm, empathetic, and patient">Empathetic</option>
+                      <option value="Concise, helpful, and direct">Concise</option>
+                    </select>
+                  </div>
+                  <div class="field">
+                    <label for="modelSelect">Ollama Model</label>
+                    <select id="modelSelect" name="modelSelect">
+                      <option value="llama3.2:3b">llama3.2:3b</option>
+                    </select>
+                  </div>
+                  <div class="field">
+                    <label for="ttsVoiceSelect">Voice</label>
+                    <select id="ttsVoiceSelect" name="ttsVoiceSelect">
+                      <option value="auto">Auto (Swara / Neerja)</option>
+                    </select>
+                  </div>
+                </div>
+
+                <div class="field-grid-2 align-center">
+                  <div class="field">
+                    <label for="ttsRate">Speed: <span id="ttsRateValue" class="mono-val">0</span></label>
+                    <input id="ttsRate" name="ttsRate" type="range" min="-4" max="4" step="1" value="0" />
+                  </div>
+                  <div class="field toggle-field">
+                    <label class="switch-label">
+                      <input id="audioEnabledToggle" type="checkbox" checked />
+                      <span>Play Voice Audio</span>
+                    </label>
+                  </div>
+                </div>
+
+                <details class="prompt-preview">
+                  <summary>Inspect Generated System Prompt</summary>
+                  <pre id="systemPromptPreview"></pre>
+                </details>
+
+                <div class="form-actions">
+                  <button type="submit" id="saveConfigBtn" class="glass-action-btn">Save Settings</button>
+                  <button type="button" id="applyAndStartBtn" class="primary-pill-btn">
+                    <span>▶</span> Apply &amp; Start Call as <span id="startBtnName">Ana</span>
+                  </button>
+                </div>
+              </div>
+            </div>
+          </form>
+        </section>
+
+        <!-- RIGHT COLUMN: LIVE VOICE CALL & TRANSCRIPT -->
+        <section class="col-pane call-pane">
+          <div class="section-heading-row">
+            <div class="heading-left-group">
+              <h2 class="fading-heading">LIVE VOICE CALL</h2>
+              <div class="dot-matrix" aria-hidden="true"></div>
+            </div>
+            <div class="mini-orbs" aria-hidden="true">
+              <span class="orb-dot"></span>
+              <span class="orb-dot"></span>
+              <span class="orb-dot"></span>
+            </div>
+          </div>
+          <div class="hairline-divider"></div>
+
+          <!-- Active Persona & Equalizer Bar -->
+          <div class="call-status-card">
+            <div class="persona-summary">
+              <span class="tl-node active-node"></span>
+              <div class="persona-meta">
+                <div class="persona-title-row">
+                  <strong id="activePersonaTitle">Ana • IIST</strong>
+                  <span class="live-chip" id="liveStageChip">READY</span>
+                </div>
+                <p id="activePersonaSub" class="persona-sub">Ready to start • Click "Apply &amp; Start Call"</p>
+              </div>
+            </div>
+
+            <div class="stage-right">
+              <div class="eq-bars" id="eqBars" aria-hidden="true">
+                <span></span><span></span><span></span><span></span><span></span><span></span><span></span>
+              </div>
+              <button type="button" id="stopAudioBtn" class="danger-pill-btn hidden">■ Stop</button>
+              <button type="button" id="resetChatBtn" class="ghost-pill-btn">Clear</button>
+            </div>
+          </div>
+
+          <div class="call-controls-strip">
+            <div class="state-indicator">
+              <span class="state-dot" id="callStateDot"></span>
+              <span id="callStateText">Idle — Start a call or type below</span>
+            </div>
+            <div class="mic-modes">
+              <label class="switch-label small-switch">
+                <input id="handsFreeToggle" type="checkbox" />
+                <span>Hands-Free Loop</span>
+              </label>
+              <label class="switch-label small-switch">
+                <input id="autoStopToggle" type="checkbox" checked />
+                <span>Auto-Stop Silence</span>
+              </label>
+            </div>
+          </div>
+
+          <!-- Transcript Feed -->
+          <div id="chatMessages" class="chat-feed">
+            <div class="empty-state" id="emptyState">
+              <div class="empty-orb">🎙️</div>
+              <h3>Set up Ana &amp; start talking</h3>
+              <p>
+                Left panel mein batayein ki <strong>Ana</strong> ko kya karna hai, kahan se bol rahi hai,
+                aur talking points add karein — phir <strong>Apply &amp; Start Call</strong> dabayein!
+              </p>
+            </div>
+          </div>
+
+          <!-- Mic Visualizer & Composer -->
+          <div class="visualizer-bar" id="visualizerBar">
+            <div class="level-track">
+              <div class="level-fill" id="micLevelFill"></div>
+            </div>
+            <span id="recordingTimer" class="recording-timer">Mic idle</span>
+          </div>
+
+          <div class="composer">
+            <button type="button" id="micBtn" class="mic-pill-btn" title="Click to talk using microphone">
+              <span>🎤</span>
+              <span id="micBtnLabel">Speak</span>
+            </button>
+
+            <form id="textChatForm" class="text-chat-form">
+              <input
+                id="textMessageInput"
+                name="textMessageInput"
+                type="text"
+                placeholder="Hinglish ya English mein likhein (Enter)..."
+                autocomplete="off"
+              />
+              <button type="submit" id="sendTextBtn" class="primary-pill-btn send-btn">Send</button>
+            </form>
+          </div>
+        </section>
+      </div>
+
+      <!-- BOTTOM CAPABILITY / STATUS PILLS (matches SKILLS section in reference image) -->
+      <footer class="skills-footer">
+        <div class="skills-heading-row">
+          <span class="fading-heading-sm">SYSTEM</span>
+          <div class="dot-matrix" aria-hidden="true"></div>
+          <div class="hairline-divider flex-1"></div>
+          <div class="mini-orbs" aria-hidden="true">
+            <span class="orb-dot"></span>
+            <span class="orb-dot"></span>
+            <span class="orb-dot"></span>
+          </div>
+        </div>
+        <div class="skills-pills-row">
+          <span class="pill" id="ollamaBadge"><span class="dot"></span> Ollama: Checking...</span>
+          <span class="pill" id="whisperBadge"><span class="dot"></span> Whisper STT: Loading...</span>
+          <span class="pill" id="voiceBadge"><span class="dot"></span> Voice: Checking...</span>
+        </div>
+      </footer>
+    </main>
+  </div>
+
+  <audio id="anaAudioPlayer" preload="auto"></audio>
+  <div id="toast" class="toast hidden"></div>
+
+  <script src="/static/app.js"></script>
+</body>
+</html>
