@@ -3,6 +3,7 @@ __pycache__/
 *$py.class
 audio_cache/
 agent_config.json
+conversations/
 .env
 .venv/
 venv/

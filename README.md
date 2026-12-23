@@ -30,3 +30,34 @@ To run the standalone CLI assistant:
 ```bash
 python voice_agent.py
 ```
+
+---
+
+## Ultra-Low-Latency Pipecat + Groq Voice Agent (`local_voice_agent.py`)
+
+A standalone, zero-cost real-time **STT → LLM → TTS** pipeline built with **Pipecat**, **Silero VAD**, **Groq** (`whisper-large-v3-turbo` + `openai/gpt-oss-20b`), **Edge TTS** (`en-IN-NeerjaNeural` / `hi-IN-SwaraNeural`), and a Python 3.14-compatible **`SoundDeviceTransport`** (no `PyAudio` build required on Windows).
+
+### Highlights
+
+- **Dynamic Persona & Checklist Setup**: Enter any task/role description at startup to generate a custom voice-optimized system instruction, pre-warmed opening greeting, and background checklist.
+- **Streaming In-Memory TTS**: `EdgeTTSProcessor` synthesizes sentence-by-sentence directly in RAM (`io.BytesIO` + `soundfile`) with zero temporary `.wav`/`.mp3` files written to disk.
+- **Half-Duplex Anti-Echo Gate**: Mutes microphone capture during speaker playback plus a 200ms cooldown to prevent laptop loudspeaker self-triggering.
+- **JSON Conversation Export**: Automatically saves session metadata, chronological turns, and per-turn latency metrics (`STT`, `LLM 1st-sentence`, `TTS`, `Total E2E`) to `conversations/conversation_<timestamp>.json` (customizable via `--save-json` or disabled via `--no-save`).
+
+### Setup & Run (`local_voice_agent.py`)
+
+1. Create a virtual environment and install dependencies:
+   ```bash
+   python -m venv .venv
+   # Windows: .venv\Scripts\pip install -r requirements-local.txt
+   pip install -r requirements-local.txt
+   ```
+2. Copy `.env.example` to `.env` and add your free Groq API key from https://console.groq.com/keys:
+   ```env
+   GROQ_API_KEY=your_groq_api_key_here
+   ```
+3. Run hardware & pipeline self-checks or launch the agent:
+   ```bash
+   python local_voice_agent.py --check
+   python local_voice_agent.py
+   ```
