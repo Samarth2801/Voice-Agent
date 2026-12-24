@@ -1,7 +1,29 @@
 const PRESETS = {
+  formbharo: {
+    agent_name: "Ana",
+    speaking_from: "ARMMAN Maternal Health",
+    preset: "formbharo",
+    mode: "formbharo",
+    language: "hinglish",
+    task_purpose:
+      "FormBharo: Conduct a friendly Hindi/Hinglish voice call to fill the 12-field ARMMAN maternal and child health enrollment form one question at a time.",
+    talking_points: [
+      "Full Name & Anganwadi / Clinic Name",
+      "District (Kamrup Metropolitan, Gaya, Leh, Mayurbhanj, Dakshina Kannada)",
+      "Pregnancy Status -> Gestational Age OR Child's Name & Date of Birth",
+      "Clinic Phone & WhatsApp Number + Aadhaar Last 4 Digits (optional)",
+    ],
+    opening_line:
+      "Namaste! Yeh ek muft maatru aur shishu swasthya seva ki automated call hai. Aapki di gayi saari jaankari surakshit rahegi. Kripya apna poora naam batayein.",
+    tone: "Friendly, polite, natural, and conversational",
+    extra_instructions:
+      "Ask one clear question at a time. Never use markdown, bullet points, or emojis.",
+  },
   iist: {
     agent_name: "Ana",
     speaking_from: "IIST",
+    preset: "iist",
+    mode: "chat",
     language: "auto",
     task_purpose:
       "Inform parents about their child's low attendance in college and speak with them politely regarding this.",
@@ -19,6 +41,8 @@ const PRESETS = {
   custom: {
     agent_name: "Ana",
     speaking_from: "",
+    preset: "custom",
+    mode: "auto",
     language: "auto",
     task_purpose: "",
     talking_points: [],
@@ -30,17 +54,21 @@ const PRESETS = {
 };
 
 const els = {
-  ollamaBadge: document.getElementById("ollamaBadge"),
+  llmEngineBadge: document.getElementById("llmEngineBadge"),
   whisperBadge: document.getElementById("whisperBadge"),
   voiceBadge: document.getElementById("voiceBadge"),
   heroRolePill: document.getElementById("heroRolePill"),
+  heroProgressBadge: document.getElementById("heroProgressBadge"),
   heroNameDisplay: document.getElementById("heroNameDisplay"),
   heroBioDisplay: document.getElementById("heroBioDisplay"),
   quickMicHeroBtn: document.getElementById("quickMicHeroBtn"),
+  scaleBtns: document.querySelectorAll(".scale-btn"),
   configForm: document.getElementById("configForm"),
   agentName: document.getElementById("agentName"),
   resetNameBtn: document.getElementById("resetNameBtn"),
   speakingFrom: document.getElementById("speakingFrom"),
+  modeSelect: document.getElementById("modeSelect"),
+  providerSelect: document.getElementById("providerSelect"),
   languageSelect: document.getElementById("languageSelect"),
   segBtns: document.querySelectorAll(".seg-btn"),
   taskPurpose: document.getElementById("taskPurpose"),
@@ -83,9 +111,25 @@ const els = {
   sendTextBtn: document.getElementById("sendTextBtn"),
   audioPlayer: document.getElementById("anaAudioPlayer"),
   toast: document.getElementById("toast"),
+  // FormBharo progress panel elements
+  fbTaskTitle: document.getElementById("fbTaskTitle"),
+  fbPipelineSub: document.getElementById("fbPipelineSub"),
+  fbPercentBig: document.getElementById("fbPercentBig"),
+  fbProgressBar: document.getElementById("fbProgressBar"),
+  fbCapturedCount: document.getElementById("fbCapturedCount"),
+  fbRemainingCount: document.getElementById("fbRemainingCount"),
+  fbSkippedCount: document.getElementById("fbSkippedCount"),
+  fbRetriesCount: document.getElementById("fbRetriesCount"),
+  fbActiveBanner: document.getElementById("fbActiveBanner"),
+  fbActiveFieldLabel: document.getElementById("fbActiveFieldLabel"),
+  fbTurnsCount: document.getElementById("fbTurnsCount"),
+  fbFieldsList: document.getElementById("fbFieldsList"),
+  fbLatencyRow: document.getElementById("fbLatencyRow"),
+  fbJsonPath: document.getElementById("fbJsonPath"),
 };
 
 let talkingPoints = [];
+let activePreset = "formbharo";
 let busy = false;
 let callEnded = false;
 let toastTimer = null;
@@ -109,6 +153,15 @@ function showToast(msg, duration = 2600) {
   els.toast.classList.remove("hidden");
   clearTimeout(toastTimer);
   toastTimer = setTimeout(() => els.toast.classList.add("hidden"), duration);
+}
+
+function applyUiScale(scale) {
+  const valid = scale === "xl" ? "xl" : "lg";
+  document.documentElement.setAttribute("data-ui-scale", valid);
+  localStorage.setItem("voice_studio_ui_scale", valid);
+  els.scaleBtns.forEach((btn) => {
+    btn.classList.toggle("active", btn.dataset.scale === valid);
+  });
 }
 
 function getAgentName() {
@@ -147,13 +200,16 @@ function collectConfig() {
   return {
     agent_name: getAgentName(),
     speaking_from: els.speakingFrom.value.trim(),
+    preset: activePreset,
+    mode: els.modeSelect.value || "auto",
+    provider: els.providerSelect.value || "auto",
     language: els.languageSelect.value || "auto",
     task_purpose: els.taskPurpose.value.trim(),
     talking_points: talkingPoints.map((p) => p.trim()).filter(Boolean),
     opening_line: els.openingLine.value.trim(),
     tone: els.toneSelect.value,
     extra_instructions: els.extraInstructions.value.trim(),
-    model: els.modelSelect.value || "llama3.2:3b",
+    model: els.modelSelect.value || "openai/gpt-oss-20b",
     tts_voice: els.ttsVoiceSelect.value || "auto",
     tts_rate: Number(els.ttsRate.value || 0),
   };
@@ -161,40 +217,26 @@ function collectConfig() {
 
 function getLanguageRule(lang) {
   if (lang === "hinglish" || lang === "hi") {
-    return "Language: Reply in casual, friendly Hinglish (easy Hindi + English mix, avoiding heavy formal Hindi).";
+    return "Language: Reply in casual, friendly Hinglish / Hindi.";
   }
   if (lang === "en") {
     return "Language: Reply ONLY in natural conversational English.";
   }
-  return "Language: Bilingual (English + Hinglish) — automatically match the caller: reply in friendly Hinglish if they speak Hindi/Hinglish, or English if they speak English.";
+  return "Language: Match caller automatically (English or Hinglish).";
 }
 
 function buildLocalPromptPreview() {
   const cfg = collectConfig();
   const lines = [`Your name is ${cfg.agent_name}.`];
-  if (cfg.speaking_from) {
-    lines.push(`You are speaking from ${cfg.speaking_from}.`);
-  }
-  lines.push("You are an AI voice assistant speaking on a live call.");
+  if (cfg.speaking_from) lines.push(`Speaking from: ${cfg.speaking_from}.`);
+  lines.push(`Mode: ${cfg.mode.toUpperCase()} | Engine: ${cfg.provider.toUpperCase()}`);
   lines.push(getLanguageRule(cfg.language));
-
-  if (cfg.task_purpose) {
-    lines.push("", "Your main task and goal:", cfg.task_purpose);
-  }
+  if (cfg.task_purpose) lines.push("", "Task:", cfg.task_purpose);
   if (cfg.talking_points.length) {
-    lines.push("", "Key topics and talking points you should cover:");
+    lines.push("", "Fields / Talking Points:");
     cfg.talking_points.forEach((pt, idx) => lines.push(`${idx + 1}. ${pt}`));
   }
-  if (cfg.extra_instructions) {
-    lines.push("", "Additional user instructions and context:", cfg.extra_instructions);
-  }
-  lines.push(
-    "",
-    "Voice conversation rules:",
-    `- Tone: ${cfg.tone}.`,
-    "- Speak naturally and politely.",
-    "- Keep your answers short, clear, and conversational for spoken playback."
-  );
+  if (cfg.extra_instructions) lines.push("", "Extra instructions:", cfg.extra_instructions);
 
   els.systemPromptPreview.textContent = lines.join("\n");
   updatePersonaHeader();
@@ -204,6 +246,7 @@ function updatePersonaHeader() {
   const name = getAgentName();
   const from = els.speakingFrom.value.trim();
   const task = els.taskPurpose.value.trim();
+  const mode = els.modeSelect.value;
   const langLabel =
     els.languageSelect.value === "hinglish" || els.languageSelect.value === "hi"
       ? "Hinglish"
@@ -212,28 +255,169 @@ function updatePersonaHeader() {
       : "Eng + Hinglish";
 
   els.startBtnName.textContent = name;
-  const initial = name.charAt(0).toUpperCase();
-  els.avatarLetter.textContent = initial;
+  els.avatarLetter.textContent = name.charAt(0).toUpperCase();
   els.activePersonaTitle.textContent = from
     ? `${name} • ${from} (${langLabel})`
     : `${name} (${langLabel})`;
   els.activePersonaSub.textContent =
-    task || "Add what Ana should do on the left, then start the call.";
+    task || "Configure task on the left, then start the call.";
 
-  if (els.heroNameDisplay) {
-    els.heroNameDisplay.textContent = name.toUpperCase();
-  }
+  if (els.heroNameDisplay) els.heroNameDisplay.textContent = name.toUpperCase();
   if (els.heroRolePill) {
+    const modeTag = mode === "formbharo" ? "FORMBHARO" : mode === "form" ? "FORM AGENT" : "VOICE AGENT";
     els.heroRolePill.textContent = from
-      ? `AI VOICE ASSISTANT • ${from.toUpperCase()} • ${langLabel.toUpperCase()}`
-      : `AI VOICE ASSISTANT • ${langLabel.toUpperCase()}`;
+      ? `${modeTag} • ${from.toUpperCase()} • ${langLabel.toUpperCase()}`
+      : `${modeTag} • ${langLabel.toUpperCase()}`;
   }
   if (els.heroBioDisplay) {
     const placePart = from ? `Speaking from ${from} — ` : "";
     els.heroBioDisplay.textContent = task
       ? `${placePart}${task}`
-      : `${placePart}Configure my role, talking points, and greeting below to start a live Hinglish or English voice call.`;
+      : `${placePart}Configure your task, language, and greeting below to start a live voice session.`;
   }
+}
+
+function formatFieldStatusLabel(status) {
+  switch (status) {
+    case "captured":
+      return { text: "Captured", cls: "captured" };
+    case "active":
+      return { text: "Asking Now", cls: "active" };
+    case "skipped_inactive":
+      return { text: "Branch Skipped", cls: "skipped" };
+    case "skipped_by_user":
+      return { text: "User Skipped", cls: "skipped" };
+    case "skipped_max_retries":
+      return { text: "Max Retries", cls: "skipped" };
+    default:
+      return { text: "Pending", cls: "" };
+  }
+}
+
+function renderFormProgress(progress, jsonPath, lastMetrics) {
+  if (!progress) return;
+
+  els.fbTurnsCount.textContent = `${progress.turns_count || 0} turns`;
+
+  if (jsonPath) {
+    const parts = jsonPath.split(/[\\/]/);
+    els.fbJsonPath.textContent = parts.slice(-2).join("/");
+    els.fbJsonPath.title = jsonPath;
+  } else {
+    els.fbJsonPath.textContent = "Ready (saves automatically on start)";
+  }
+
+  if (lastMetrics && Object.keys(lastMetrics).length) {
+    const segs = [];
+    if (lastMetrics.stt !== undefined) segs.push(`STT ${Math.round(lastMetrics.stt)}ms`);
+    if (lastMetrics.llm !== undefined) segs.push(`LLM ${Math.round(lastMetrics.llm)}ms`);
+    if (lastMetrics.tts !== undefined) segs.push(`TTS ${Math.round(lastMetrics.tts)}ms`);
+    if (lastMetrics.total_e2e !== undefined) segs.push(`E2E ${Math.round(lastMetrics.total_e2e)}ms`);
+    const evtText = progress.last_events && progress.last_events.length
+      ? ` | ${progress.last_events[0]}`
+      : "";
+    els.fbLatencyRow.textContent = `${segs.join(" • ")}${evtText}`;
+  } else {
+    els.fbLatencyRow.textContent = "Latency: waiting for turn";
+  }
+
+  if (!progress.enabled) {
+    els.fbTaskTitle.textContent = "Conversational Voice Mode";
+    els.fbPipelineSub.textContent = "Free-form conversational agent (JSON transcript saved)";
+    els.fbPercentBig.textContent = `${progress.turns_count || 0}t`;
+    els.fbProgressBar.style.width = progress.turns_count ? "100%" : "0%";
+    els.fbCapturedCount.textContent = `${progress.turns_count || 0}`;
+    els.fbRemainingCount.textContent = "Open";
+    els.fbSkippedCount.textContent = "0";
+    els.fbRetriesCount.textContent = "0";
+    els.fbActiveFieldLabel.textContent = "Open Conversation (switch to FormBharo preset for 12-field tracking)";
+    els.heroProgressBadge.textContent = `Chat Mode • ${progress.turns_count || 0} Turns • JSON Saved`;
+    els.fbFieldsList.innerHTML = "";
+    const info = document.createElement("div");
+    info.className = "fb-field-card";
+    info.innerHTML =
+      '<div class="fb-field-title">Conversational Task Active</div><div class="fb-field-hint">Select <strong>FormBharo (12-Field ARMMAN)</strong> or choose <strong>Custom Structured Form</strong> mode to track exact field-by-field completion %.</div>';
+    els.fbFieldsList.appendChild(info);
+    return;
+  }
+
+  const pct = Number(progress.percent || 0);
+  const doneCount = (progress.captured_count || 0) + (progress.skipped_user_count || 0);
+  const totalActive = progress.active_total || progress.total_schema_fields || 0;
+
+  els.fbTaskTitle.textContent = progress.title || "FormBharo Enrollment";
+  els.fbPipelineSub.textContent = "EXTRACT LLM → Rule-Based Validator → REPLY LLM";
+  els.fbPercentBig.textContent = `${pct}%`;
+  els.fbProgressBar.style.width = `${pct}%`;
+  els.fbCapturedCount.textContent = `${progress.captured_count} / ${totalActive}`;
+  els.fbRemainingCount.textContent = String(progress.remaining_count ?? 0);
+  els.fbSkippedCount.textContent = String(
+    (progress.skipped_user_count || 0) + (progress.skipped_inactive_count || 0)
+  );
+  els.fbRetriesCount.textContent = String(progress.retries_total ?? 0);
+
+  if (progress.outcome === "completed") {
+    els.fbActiveFieldLabel.textContent = "All required fields captured — Completed!";
+    els.heroProgressBadge.textContent = `100% Complete • ${progress.captured_count}/${totalActive} Fields`;
+  } else if (progress.outcome === "incomplete") {
+    els.fbActiveFieldLabel.textContent = "Ended (retry limit reached on required field)";
+    els.heroProgressBadge.textContent = `${pct}% • Incomplete (${doneCount}/${totalActive})`;
+  } else {
+    els.fbActiveFieldLabel.textContent = progress.active_field_label || "Waiting to start";
+    els.heroProgressBadge.textContent = `${pct}% Complete • ${progress.captured_count} / ${totalActive} Fields (${progress.remaining_count} left)`;
+  }
+
+  els.fbFieldsList.innerHTML = "";
+  (progress.fields || []).forEach((f) => {
+    const card = document.createElement("div");
+    card.className = `fb-field-card status-${f.status}`;
+
+    const top = document.createElement("div");
+    top.className = "fb-field-top";
+
+    const left = document.createElement("div");
+    const title = document.createElement("span");
+    title.className = "fb-field-title";
+    title.textContent = `${f.index}. ${f.label} `;
+    const ftype = document.createElement("span");
+    ftype.className = "fb-field-type";
+    ftype.textContent = `(${f.field_type})`;
+    left.append(title, ftype);
+
+    const badgeInfo = formatFieldStatusLabel(f.status);
+    const pill = document.createElement("span");
+    pill.className = `fb-status-pill ${badgeInfo.cls}`;
+    pill.textContent = badgeInfo.text;
+
+    top.append(left, pill);
+    card.appendChild(top);
+
+    if (f.value !== null && f.value !== undefined && f.value !== "") {
+      const valDiv = document.createElement("div");
+      valDiv.className = "fb-field-val";
+      valDiv.textContent = `✓ ${String(f.value)}`;
+      card.appendChild(valDiv);
+    } else if (f.status === "active") {
+      const hint = document.createElement("div");
+      hint.className = "fb-field-hint";
+      hint.textContent = f.question_prompt;
+      card.appendChild(hint);
+    } else if (f.condition && f.status === "skipped_inactive") {
+      const hint = document.createElement("div");
+      hint.className = "fb-field-hint";
+      hint.textContent = `Inactive branch (${f.condition.field} = ${f.condition.equals})`;
+      card.appendChild(hint);
+    }
+
+    if (f.retries > 0 && f.status !== "captured") {
+      const retryNote = document.createElement("div");
+      retryNote.className = "fb-field-hint";
+      retryNote.textContent = `Retries: ${f.retries} / ${f.max_retries} (on fail: ${f.on_fail})`;
+      card.appendChild(retryNote);
+    }
+
+    els.fbFieldsList.appendChild(card);
+  });
 }
 
 function renderTalkingPoints() {
@@ -294,20 +478,16 @@ function generateOpeningLine() {
     let intro = `Hello! Main ${name} bol rahi hoon`;
     if (from) intro += ` ${from} se`;
     intro += ".";
-    if (task) {
-      els.openingLine.value = `${intro} ${task} Kya abhi baat karne ka sahi time hai?`;
-    } else {
-      els.openingLine.value = `${intro} Bataiye, main aapki kya help kar sakti hoon?`;
-    }
+    els.openingLine.value = task
+      ? `${intro} ${task} Kya abhi baat karne ka sahi time hai?`
+      : `${intro} Bataiye, main aapki kya help kar sakti hoon?`;
   } else {
     let intro = `Hello! I am ${name}, an AI voice assistant`;
     if (from) intro += ` from ${from}`;
     intro += ".";
-    if (task) {
-      els.openingLine.value = `${intro} ${task} May I speak with you regarding this?`;
-    } else {
-      els.openingLine.value = `${intro} How can I help you today?`;
-    }
+    els.openingLine.value = task
+      ? `${intro} ${task} May I speak with you regarding this?`
+      : `${intro} How can I help you today?`;
   }
   buildLocalPromptPreview();
 }
@@ -315,6 +495,13 @@ function generateOpeningLine() {
 function applyConfigToForm(cfg) {
   els.agentName.value = cfg.agent_name || "Ana";
   els.speakingFrom.value = cfg.speaking_from || "";
+  if (cfg.preset) activePreset = cfg.preset;
+  if (cfg.mode && [...els.modeSelect.options].some((o) => o.value === cfg.mode)) {
+    els.modeSelect.value = cfg.mode;
+  }
+  if (cfg.provider && [...els.providerSelect.options].some((o) => o.value === cfg.provider)) {
+    els.providerSelect.value = cfg.provider;
+  }
   setLanguageValue(cfg.language === "hi" ? "hinglish" : cfg.language || "auto");
   els.taskPurpose.value = cfg.task_purpose || "";
   talkingPoints = Array.isArray(cfg.talking_points) ? [...cfg.talking_points] : [];
@@ -324,10 +511,7 @@ function applyConfigToForm(cfg) {
   if (cfg.model && [...els.modelSelect.options].some((o) => o.value === cfg.model)) {
     els.modelSelect.value = cfg.model;
   }
-  if (
-    cfg.tts_voice &&
-    [...els.ttsVoiceSelect.options].some((o) => o.value === cfg.tts_voice)
-  ) {
+  if (cfg.tts_voice && [...els.ttsVoiceSelect.options].some((o) => o.value === cfg.tts_voice)) {
     els.ttsVoiceSelect.value = cfg.tts_voice;
   }
   if (cfg.tts_rate !== undefined) {
@@ -410,8 +594,7 @@ function speakWithBrowserFallback(text, allowHandsFreeNext = false) {
     window.speechSynthesis.cancel();
     const utter = new SpeechSynthesisUtterance(text);
     const hasHindi = /[\u0900-\u097F]/.test(text);
-    utter.lang =
-      hasHindi || els.languageSelect.value === "hinglish" ? "hi-IN" : "en-IN";
+    utter.lang = hasHindi || els.languageSelect.value === "hinglish" ? "hi-IN" : "en-IN";
     els.stopAudioBtn.classList.remove("hidden");
     setCallState("speaking", `${getAgentName()} is speaking...`);
 
@@ -426,9 +609,7 @@ function speakWithBrowserFallback(text, allowHandsFreeNext = false) {
       resolve();
       if (triggerNext && allowHandsFreeNext && els.handsFreeToggle.checked && !callEnded) {
         setTimeout(() => {
-          if (!isRecording && !busy && !callEnded) {
-            startRecording();
-          }
+          if (!isRecording && !busy && !callEnded) startRecording();
         }, 350);
       }
     };
@@ -493,9 +674,7 @@ async function playMessageAudio(text, existingUrl = null, allowHandsFreeNext = f
       resolve();
       if (triggerNext && allowHandsFreeNext && els.handsFreeToggle.checked && !callEnded) {
         setTimeout(() => {
-          if (!isRecording && !busy && !callEnded) {
-            startRecording();
-          }
+          if (!isRecording && !busy && !callEnded) startRecording();
         }, 350);
       }
     };
@@ -512,43 +691,49 @@ async function loadHealth() {
     const res = await fetch("/api/health");
     const data = await res.json();
 
-    if (data.ollama_connected) {
-      els.ollamaBadge.className = "pill ok";
-      els.ollamaBadge.innerHTML = `<span class="dot"></span> Ollama: Connected`;
-      if (Array.isArray(data.ollama_models) && data.ollama_models.length) {
-        const current = els.modelSelect.value;
-        els.modelSelect.innerHTML = "";
-        data.ollama_models.forEach((m) => {
-          const opt = document.createElement("option");
-          opt.value = m;
-          opt.textContent = m;
-          els.modelSelect.appendChild(opt);
-        });
-        if ([...els.modelSelect.options].some((o) => o.value === current)) {
-          els.modelSelect.value = current;
-        }
+    const allModels = [
+      ...(Array.isArray(data.groq_models) ? data.groq_models : []),
+      ...(Array.isArray(data.ollama_models) ? data.ollama_models : []),
+    ];
+    if (allModels.length) {
+      const current = els.modelSelect.value;
+      els.modelSelect.innerHTML = "";
+      allModels.forEach((m) => {
+        const opt = document.createElement("option");
+        opt.value = m;
+        opt.textContent = m;
+        els.modelSelect.appendChild(opt);
+      });
+      if ([...els.modelSelect.options].some((o) => o.value === current)) {
+        els.modelSelect.value = current;
       }
-    } else {
-      els.ollamaBadge.className = "pill err";
-      els.ollamaBadge.innerHTML = `<span class="dot"></span> Ollama: Offline`;
     }
 
-    if (data.whisper_status === "ready") {
+    if (data.groq_connected) {
+      els.llmEngineBadge.className = "pill ok";
+      els.llmEngineBadge.innerHTML = `<span class="dot"></span> LLM: Groq Ready`;
+    } else if (data.ollama_connected) {
+      els.llmEngineBadge.className = "pill ok";
+      els.llmEngineBadge.innerHTML = `<span class="dot"></span> LLM: Ollama Ready`;
+    } else {
+      els.llmEngineBadge.className = "pill err";
+      els.llmEngineBadge.innerHTML = `<span class="dot"></span> LLM: Offline`;
+    }
+
+    if (data.whisper_status === "groq-ready") {
       els.whisperBadge.className = "pill ok";
-      els.whisperBadge.innerHTML = `<span class="dot"></span> Whisper STT: Ready`;
-    } else if (data.whisper_status === "error") {
-      els.whisperBadge.className = "pill err";
-      els.whisperBadge.innerHTML = `<span class="dot"></span> Whisper STT: Error`;
+      els.whisperBadge.innerHTML = `<span class="dot"></span> STT: Groq Whisper Turbo`;
+    } else if (data.whisper_status === "ready") {
+      els.whisperBadge.className = "pill ok";
+      els.whisperBadge.innerHTML = `<span class="dot"></span> STT: Faster-Whisper`;
     } else {
       els.whisperBadge.className = "pill";
-      els.whisperBadge.innerHTML = `<span class="dot"></span> Whisper STT: Loading...`;
-      setTimeout(loadHealth, 2500);
+      els.whisperBadge.innerHTML = `<span class="dot"></span> STT: ${data.whisper_status}`;
     }
 
     if (Array.isArray(data.tts_voices) && data.tts_voices.length) {
       const currentVoice = els.ttsVoiceSelect.value;
-      els.ttsVoiceSelect.innerHTML =
-        '<option value="auto">Auto (Swara Hinglish / Neerja Eng)</option>';
+      els.ttsVoiceSelect.innerHTML = '<option value="auto">Auto (Swara / Neerja)</option>';
       data.tts_voices.forEach((v) => {
         const opt = document.createElement("option");
         opt.value = v.name;
@@ -559,13 +744,10 @@ async function loadHealth() {
         els.ttsVoiceSelect.value = currentVoice;
       }
       els.voiceBadge.className = "pill ok";
-      els.voiceBadge.innerHTML = `<span class="dot"></span> Voice: Hinglish + Eng Ready`;
-    } else {
-      els.voiceBadge.className = "pill err";
-      els.voiceBadge.innerHTML = `<span class="dot"></span> Voice: Not Found`;
+      els.voiceBadge.innerHTML = `<span class="dot"></span> TTS: RAM Edge Voices Ready`;
     }
   } catch {
-    els.ollamaBadge.className = "pill err";
+    els.llmEngineBadge.className = "pill err";
   }
 }
 
@@ -574,19 +756,18 @@ async function loadInitialConfig() {
   const data = await res.json();
   applyConfigToForm(data.config);
   els.systemPromptPreview.textContent = data.system_prompt;
+  callEnded = Boolean(data.ended);
 
   if (Array.isArray(data.messages) && data.messages.length) {
     els.chatMessages.innerHTML = "";
     data.messages.forEach((m) => appendMessage(m.role, m.content));
   }
+  renderFormProgress(data.form_progress, data.json_path, data.last_metrics);
 }
 
 async function saveConfigOnly(e) {
   e.preventDefault();
   const cfg = collectConfig();
-  if (!els.agentName.value.trim()) {
-    els.agentName.value = "Ana";
-  }
   const res = await fetch("/api/config", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
@@ -603,14 +784,12 @@ async function startNewCall() {
   stopAudioPlayback();
   if (isRecording) stopRecording(true);
 
-  if (!els.agentName.value.trim()) {
-    els.agentName.value = "Ana";
-  }
+  if (!els.agentName.value.trim()) els.agentName.value = "Ana";
   const cfg = collectConfig();
 
   busy = true;
   els.applyAndStartBtn.disabled = true;
-  setCallState("thinking", `Starting call as ${cfg.agent_name}...`);
+  setCallState("thinking", `Starting ${cfg.mode.toUpperCase()} call as ${cfg.agent_name}...`);
 
   let greetingText = "";
   let audioUrl = null;
@@ -621,9 +800,7 @@ async function startNewCall() {
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(cfg),
     });
-    if (!res.ok) {
-      throw new Error("Failed to start session");
-    }
+    if (!res.ok) throw new Error("Failed to start session");
     const data = await res.json();
     callEnded = false;
     els.systemPromptPreview.textContent = data.system_prompt;
@@ -633,6 +810,7 @@ async function startNewCall() {
     greetingText = data.greeting_text;
     audioUrl = data.audio_url;
     appendMessage("assistant", greetingText, audioUrl);
+    renderFormProgress(data.form_progress, data.json_path, data.last_metrics);
     showToast(`${cfg.agent_name} is live!`);
   } catch (err) {
     showToast(`Error: ${err.message}`);
@@ -672,16 +850,15 @@ async function sendTextMessage(text) {
       }),
     });
     const data = await res.json();
-    if (!res.ok) {
-      throw new Error(data.detail || "Chat error");
-    }
+    if (!res.ok) throw new Error(data.detail || "Chat error");
     callEnded = Boolean(data.ended);
     replyText = data.assistant_text;
     audioUrl = data.audio_url;
     appendMessage("assistant", replyText, audioUrl);
+    renderFormProgress(data.form_progress, data.json_path, data.last_metrics);
   } catch (err) {
     showToast(err.message);
-    setCallState("", "Connection error — check Ollama");
+    setCallState("", "Connection error");
   } finally {
     busy = false;
     els.sendTextBtn.disabled = false;
@@ -735,9 +912,7 @@ function encodeWav16k(chunks, sourceRate) {
   const view = new DataView(buffer);
 
   const writeStr = (pos, str) => {
-    for (let i = 0; i < str.length; i++) {
-      view.setUint8(pos + i, str.charCodeAt(i));
-    }
+    for (let i = 0; i < str.length; i++) view.setUint8(pos + i, str.charCodeAt(i));
   };
 
   writeStr(0, "RIFF");
@@ -768,7 +943,7 @@ async function startRecording() {
 
   try {
     mediaStream = await navigator.mediaDevices.getUserMedia({ audio: true });
-  } catch (err) {
+  } catch {
     showToast("Microphone permission denied or unavailable.");
     return;
   }
@@ -794,9 +969,7 @@ async function startRecording() {
     recordedChunks.push(new Float32Array(channelData));
 
     let sumSq = 0;
-    for (let i = 0; i < channelData.length; i++) {
-      sumSq += channelData[i] * channelData[i];
-    }
+    for (let i = 0; i < channelData.length; i++) sumSq += channelData[i] * channelData[i];
     const rms = Math.sqrt(sumSq / channelData.length);
     const pct = Math.min(100, Math.round(rms * 420));
     els.micLevelFill.style.width = `${pct}%`;
@@ -808,7 +981,7 @@ async function startRecording() {
     }
 
     const elapsed = now - recordingStartTime;
-    if (els.autoStopToggle.checked && speechDetected && now - lastSpeechTime > 1500) {
+    if (els.autoStopToggle.checked && speechDetected && now - lastSpeechTime > 1200) {
       stopRecording(false);
     } else if (elapsed > 20000) {
       stopRecording(false);
@@ -840,12 +1013,8 @@ async function stopRecording(discard = false) {
     processorNode.onaudioprocess = null;
   }
   if (sourceNode) sourceNode.disconnect();
-  if (mediaStream) {
-    mediaStream.getTracks().forEach((t) => t.stop());
-  }
-  if (audioCtx) {
-    await audioCtx.close().catch(() => {});
-  }
+  if (mediaStream) mediaStream.getTracks().forEach((t) => t.stop());
+  if (audioCtx) await audioCtx.close().catch(() => {});
 
   const chunks = recordedChunks;
   recordedChunks = [];
@@ -863,7 +1032,7 @@ async function sendVoiceTurn(wavBlob) {
   busy = true;
   els.micBtn.disabled = true;
   els.sendTextBtn.disabled = true;
-  setCallState("thinking", "Transcribing with Whisper & thinking...");
+  setCallState("thinking", "Transcribing & running FormBharo EXTRACT/REPLY...");
 
   let replyText = "";
   let audioUrl = null;
@@ -878,9 +1047,7 @@ async function sendVoiceTurn(wavBlob) {
       body: formData,
     });
     const data = await res.json();
-    if (!res.ok) {
-      throw new Error(data.detail || "Voice processing failed");
-    }
+    if (!res.ok) throw new Error(data.detail || "Voice processing failed");
 
     if (!data.user_text) {
       emptySpeech = true;
@@ -891,6 +1058,7 @@ async function sendVoiceTurn(wavBlob) {
       audioUrl = data.audio_url;
       appendMessage("user", data.user_text);
       appendMessage("assistant", replyText, audioUrl);
+      renderFormProgress(data.form_progress, data.json_path, data.last_metrics);
     }
   } catch (err) {
     showToast(err.message);
@@ -912,12 +1080,20 @@ async function sendVoiceTurn(wavBlob) {
 // EVENT LISTENERS
 // ---------------------------
 
+els.scaleBtns.forEach((btn) => {
+  btn.addEventListener("click", () => applyUiScale(btn.dataset.scale));
+});
+
 document.querySelectorAll("[data-preset]").forEach((btn) => {
   btn.addEventListener("click", () => {
-    const preset = PRESETS[btn.dataset.preset];
+    const presetKey = btn.dataset.preset;
+    const preset = PRESETS[presetKey];
     if (!preset) return;
+    activePreset = presetKey;
+    document.querySelectorAll("[data-preset]").forEach((b) => b.classList.remove("highlight-chip"));
+    btn.classList.add("highlight-chip");
     applyConfigToForm({ ...collectConfig(), ...preset });
-    showToast(`Loaded "${btn.textContent}" template`);
+    showToast(`Loaded "${btn.textContent}" — click Apply & Start Call`);
   });
 });
 
@@ -936,6 +1112,8 @@ els.resetNameBtn.addEventListener("click", () => {
 [
   els.agentName,
   els.speakingFrom,
+  els.modeSelect,
+  els.providerSelect,
   els.languageSelect,
   els.taskPurpose,
   els.openingLine,
@@ -966,26 +1144,23 @@ els.stopAudioBtn.addEventListener("click", stopAudioPlayback);
 els.resetChatBtn.addEventListener("click", async () => {
   stopAudioPlayback();
   if (isRecording) stopRecording(true);
-  await fetch("/api/session/reset", { method: "POST" });
+  const res = await fetch("/api/session/reset", { method: "POST" });
+  const data = await res.json();
   callEnded = false;
   els.chatMessages.innerHTML = "";
   els.chatMessages.appendChild(els.emptyState);
   els.emptyState.classList.remove("hidden");
+  renderFormProgress(data.form_progress, data.json_path, data.last_metrics);
   setCallState("", "Chat cleared");
 });
 
 els.micBtn.addEventListener("click", () => {
-  if (isRecording) {
-    stopRecording(false);
-  } else {
-    startRecording();
-  }
+  if (isRecording) stopRecording(false);
+  else startRecording();
 });
 
 if (els.quickMicHeroBtn) {
-  els.quickMicHeroBtn.addEventListener("click", () => {
-    els.micBtn.click();
-  });
+  els.quickMicHeroBtn.addEventListener("click", () => els.micBtn.click());
 }
 
 els.textChatForm.addEventListener("submit", async (e) => {
@@ -999,6 +1174,7 @@ els.textChatForm.addEventListener("submit", async (e) => {
 
 // Initialize
 (async function init() {
+  applyUiScale(localStorage.getItem("voice_studio_ui_scale") || "lg");
   await loadHealth();
   await loadInitialConfig();
 })();

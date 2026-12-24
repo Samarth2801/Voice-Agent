@@ -39,10 +39,11 @@ A standalone, zero-cost real-time **STT → LLM → TTS** pipeline built with **
 
 ### Highlights
 
-- **Dynamic Persona & Checklist Setup**: Enter any task/role description at startup to generate a custom voice-optimized system instruction, pre-warmed opening greeting, and background checklist.
-- **Streaming In-Memory TTS**: `EdgeTTSProcessor` synthesizes sentence-by-sentence directly in RAM (`io.BytesIO` + `soundfile`) with zero temporary `.wav`/`.mp3` files written to disk.
+- **FormBharo Hybrid Form-Filling Architecture ([docs/formbharo.md](docs/formbharo.md))**: Inspired by *FormBharo: Designing and Evaluating a Voice Agent for Conversational Form Filling in Rural India* (Dalmia et al., [arXiv:2608.06027v1](https://arxiv.org/abs/2608.06027v1)), supports `EXTRACT LLM -> deterministic rule-based validator & branching -> REPLY LLM` alongside free-form chat mode.
+- **Dynamic Persona, Form Preset & Custom Schemas**: Auto-generates structured form schemas or open-ended personas from `--task`, includes the 12-field ARMMAN Hindi enrollment preset (`--preset formbharo`), and accepts custom JSON schemas (`--form schema.json`).
+- **Streaming In-Memory TTS (Zero MP3s on Disk)**: `EdgeTTSProcessor` synthesizes sentence-by-sentence directly in RAM (`io.BytesIO` + `soundfile`) with zero `.wav` or `.mp3` files written to disk.
 - **Half-Duplex Anti-Echo Gate**: Mutes microphone capture during speaker playback plus a 200ms cooldown to prevent laptop loudspeaker self-triggering.
-- **JSON Conversation Export**: Automatically saves session metadata, chronological turns, and per-turn latency metrics (`STT`, `LLM 1st-sentence`, `TTS`, `Total E2E`) to `conversations/conversation_<timestamp>.json` (customizable via `--save-json` or disabled via `--no-save`).
+- **JSON-Only Conversation & Form-State Export**: Automatically saves session metadata, validated `form_state`, chronological turns, and per-turn latency metrics (`STT`, `LLM 1st-sentence`, `TTS`, `Total E2E`) to `conversations/conversation_<timestamp>.json` (customizable via `--save-json` or disabled via `--no-save`).
 
 ### Setup & Run (`local_voice_agent.py`)
 
@@ -60,4 +61,6 @@ A standalone, zero-cost real-time **STT → LLM → TTS** pipeline built with **
    ```bash
    python local_voice_agent.py --check
    python local_voice_agent.py
+   # Or launch the FormBharo 12-field Hindi maternal-health enrollment preset:
+   python local_voice_agent.py --preset formbharo
    ```

@@ -19,7 +19,7 @@ import argparse
 import asyncio
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import date, datetime
 import io
 import json
 import os
@@ -50,6 +50,7 @@ from pipecat.frames.frames import (
     Frame,
     InputAudioRawFrame,
     InterruptionFrame,
+    LLMContextFrame,
     LLMFullResponseEndFrame,
     LLMFullResponseStartFrame,
     LLMTextFrame,
@@ -102,6 +103,7 @@ DEFAULT_GROQ_LLM_MODEL = "openai/gpt-oss-20b"
 DEFAULT_ENGLISH_VOICE = "en-IN-NeerjaNeural"
 DEFAULT_HINDI_VOICE = "hi-IN-SwaraNeural"
 TASK_COMPLETE_TOKEN = "[TASK_COMPLETE]"
+TASK_INCOMPLETE_TOKEN = "[TASK_INCOMPLETE]"
 DEFAULT_CONVERSATIONS_DIR = Path(__file__).resolve().parent / "conversations"
 
 EXIT_PHRASES = (
@@ -148,7 +150,7 @@ def configure_windows_console(debug: bool = False) -> None:
 
 def clean_spoken_text(text: str) -> str:
     """Strip markdown, bullets, emojis, and internal control tokens for clean TTS."""
-    cleaned = text.replace(TASK_COMPLETE_TOKEN, "")
+    cleaned = text.replace(TASK_COMPLETE_TOKEN, "").replace(TASK_INCOMPLETE_TOKEN, "")
     # Remove fenced code markers, inline code backticks, bold/italic markers, headings
     cleaned = re.sub(r"```[\s\S]*?```", " ", cleaned)
     cleaned = re.sub(r"[`*_~#]+", "", cleaned)
@@ -420,6 +422,8 @@ class ConversationRecorder:
         checklist: list[str],
         voice: str,
         language: str,
+        mode: str = "chat",
+        form_schema: dict[str, Any] | None = None,
         stt_model: str = DEFAULT_GROQ_STT_MODEL,
         llm_model: str = DEFAULT_GROQ_LLM_MODEL,
     ) -> None:
@@ -430,6 +434,9 @@ class ConversationRecorder:
         self._checklist = list(checklist)
         self._voice = voice
         self._language = language
+        self._mode = mode
+        self._form_schema = form_schema
+        self._form_state: dict[str, Any] | None = None
         self._stt_model = stt_model
         self._llm_model = llm_model
 
@@ -442,6 +449,11 @@ class ConversationRecorder:
 
         self._data_lock = threading.Lock()
         self._file_lock = threading.Lock()
+
+    def update_form_state(self, state: dict[str, Any]) -> None:
+        """Persist latest deterministic form state snapshot for JSON export."""
+        with self._data_lock:
+            self._form_state = json.loads(json.dumps(state, ensure_ascii=False))
 
     def record_turn(
         self,
@@ -480,12 +492,13 @@ class ConversationRecorder:
                 if self._duration_secs is not None
                 else round(max(0.0, time.monotonic() - self._started_mono), 2)
             )
-            return {
+            payload: dict[str, Any] = {
                 "session_id": self.session_id,
                 "started_at": self._started_at,
                 "ended_at": self._ended_at,
                 "duration_secs": duration,
                 "status": self._status,
+                "mode": self._mode,
                 "task_description": self._task_description,
                 "voice": self._voice,
                 "language": self._language,
@@ -503,6 +516,11 @@ class ConversationRecorder:
                 },
                 "conversation": turns_copy,
             }
+            if self._form_schema is not None:
+                payload["form_schema"] = self._form_schema
+            if self._form_state is not None:
+                payload["form_state"] = self._form_state
+            return payload
 
     def save(self) -> Path:
         """Atomically write current conversation snapshot to disk as UTF-8 JSON."""
@@ -527,6 +545,820 @@ class ConversationRecorder:
             self._ended_at = _now_iso()
             self._duration_secs = round(max(0.0, time.monotonic() - self._started_mono), 2)
         return self.save()
+
+
+# ---------------------------------------------------------------------------
+# FormBharo Hybrid Form-Filling Architecture (arXiv:2608.06027v1)
+# ---------------------------------------------------------------------------
+
+VALID_FIELD_TYPES = ("text", "integer", "boolean", "phone", "digits", "date", "categorical")
+
+_NUMBER_WORDS: dict[str, int] = {
+    "zero": 0, "one": 1, "two": 2, "three": 3, "four": 4, "five": 5,
+    "six": 6, "seven": 7, "eight": 8, "nine": 9, "ten": 10, "eleven": 11, "twelve": 12,
+    "shunya": 0, "ek": 1, "do": 2, "teen": 3, "char": 4, "paanch": 5, "panch": 5,
+    "chhe": 6, "che": 6, "saat": 7, "sat": 7, "aath": 8, "ath": 8, "nau": 9, "das": 10,
+}
+
+_TRUE_WORDS = frozenset({"true", "yes", "y", "yeah", "yep", "haan", "han", "ha", "ji", "ji haan", "1"})
+_FALSE_WORDS = frozenset({"false", "no", "n", "nope", "nahi", "na", "nahin", "ji nahi", "0"})
+_PLACEHOLDER_WORDS = frozenset({"", "none", "null", "n/a", "na", "unknown", "skip", "dont know", "don't know"})
+
+
+@dataclass
+class FormField:
+    """Definition and validation policy for a single structured form field."""
+
+    name: str
+    label: str
+    question_prompt: str
+    field_type: str = "text"
+    max_retries: int = 2
+    on_fail: str = "skip"
+    condition: dict[str, Any] | None = None
+    options: list[str] = field(default_factory=list)
+    min_length: int = 1
+    min_value: int | None = None
+    max_value: int | None = None
+    exact_digits: int | None = None
+    must_be_past: bool = False
+
+    def to_dict(self) -> dict[str, Any]:
+        data: dict[str, Any] = {
+            "name": self.name,
+            "label": self.label,
+            "question_prompt": self.question_prompt,
+            "field_type": self.field_type,
+            "max_retries": self.max_retries,
+            "on_fail": self.on_fail,
+        }
+        if self.condition:
+            data["condition"] = dict(self.condition)
+        if self.options:
+            data["options"] = list(self.options)
+        if self.min_length != 1:
+            data["min_length"] = self.min_length
+        if self.min_value is not None:
+            data["min_value"] = self.min_value
+        if self.max_value is not None:
+            data["max_value"] = self.max_value
+        if self.exact_digits is not None:
+            data["exact_digits"] = self.exact_digits
+        if self.must_be_past:
+            data["must_be_past"] = True
+        return data
+
+    @classmethod
+    def from_dict(cls, raw: dict[str, Any]) -> FormField:
+        ftype = str(raw.get("field_type", "text")).strip().lower()
+        if ftype == "number":
+            ftype = "integer"
+        if ftype not in VALID_FIELD_TYPES:
+            ftype = "text"
+        on_fail = str(raw.get("on_fail", "skip")).strip().lower()
+        if on_fail not in ("skip", "end"):
+            on_fail = "skip"
+        cond = raw.get("condition")
+        if not isinstance(cond, dict) or "field" not in cond or "equals" not in cond:
+            cond = None
+        options = [str(o).strip() for o in (raw.get("options") or []) if str(o).strip()]
+        return cls(
+            name=re.sub(r"[^a-zA-Z0-9_]+", "_", str(raw.get("name", "field")).strip()).strip("_").lower() or "field",
+            label=str(raw.get("label", raw.get("name", "Field"))).strip(),
+            question_prompt=str(raw.get("question_prompt", f"Please provide {raw.get('label', 'this detail')}.")).strip(),
+            field_type=ftype,
+            max_retries=max(0, min(5, int(raw.get("max_retries", 2)))),
+            on_fail=on_fail,
+            condition=cond,
+            options=options,
+            min_length=max(1, int(raw.get("min_length", 1))),
+            min_value=int(raw["min_value"]) if raw.get("min_value") is not None else None,
+            max_value=int(raw["max_value"]) if raw.get("max_value") is not None else None,
+            exact_digits=int(raw["exact_digits"]) if raw.get("exact_digits") is not None else None,
+            must_be_past=bool(raw.get("must_be_past", False)),
+        )
+
+
+@dataclass
+class FormSchema:
+    """Structured form workflow configuration with branching and lifecycle scripts."""
+
+    title: str
+    language: str
+    opening_greeting: str
+    completion_script: str
+    incomplete_script: str
+    fields: list[FormField]
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "title": self.title,
+            "language": self.language,
+            "opening_greeting": self.opening_greeting,
+            "completion_script": self.completion_script,
+            "incomplete_script": self.incomplete_script,
+            "fields": [f.to_dict() for f in self.fields],
+        }
+
+    @classmethod
+    def from_dict(cls, raw: dict[str, Any]) -> FormSchema:
+        raw_fields = raw.get("fields", [])
+        fields = [FormField.from_dict(item) for item in raw_fields if isinstance(item, dict)]
+        lang = str(raw.get("language", "en")).strip().lower()
+        if lang not in ("en", "hi"):
+            lang = "en"
+        first_q = fields[0].question_prompt if fields else "How can I help you?"
+        default_open = (
+            f"Namaste! Main aapka form bharne mein madad karungi. {first_q}"
+            if lang == "hi"
+            else f"Hello! I will help fill out your details quickly. {first_q}"
+        )
+        default_done = (
+            "Jaankari dene ke liye dhanyavaad. Aapka form safaltapoorvak darj ho gaya hai."
+            if lang == "hi"
+            else "Thank you for sharing all the details. Your form is now complete."
+        )
+        default_inc = (
+            "Maaf kijiye, abhi aapki jaankari darj nahi ho saki, isliye call samapt ho rahi hai. Dhanyavaad."
+            if lang == "hi"
+            else "Sorry, we could not capture the required details right now, so I am ending our call. Thank you."
+        )
+        return cls(
+            title=str(raw.get("title", "Structured Voice Form")).strip(),
+            language=lang,
+            opening_greeting=clean_spoken_text(str(raw.get("opening_greeting", ""))) or default_open,
+            completion_script=clean_spoken_text(str(raw.get("completion_script", ""))) or default_done,
+            incomplete_script=clean_spoken_text(str(raw.get("incomplete_script", ""))) or default_inc,
+            fields=fields,
+        )
+
+
+def build_formbharo_armman_schema() -> FormSchema:
+    """
+    Construct the 12-field ARMMAN Maternal & Child Health enrollment form from
+    FormBharo (Dalmia et al., arXiv:2608.06027v1, Table 1 & Figure 3).
+    """
+    fields = [
+        FormField(
+            name="name",
+            label="Full Name",
+            question_prompt="Aapka poora naam kya hai?",
+            field_type="text",
+            max_retries=1,
+            on_fail="skip",
+            min_length=2,
+        ),
+        FormField(
+            name="district",
+            label="District",
+            question_prompt="Aapka zila kaunsa hai? Kamrup Metropolitan, Gaya, Leh, Mayurbhanj, ya Dakshina Kannada mein se batayein.",
+            field_type="categorical",
+            options=["Kamrup Metropolitan", "Gaya", "Leh", "Mayurbhanj", "Dakshina Kannada"],
+            max_retries=2,
+            on_fail="end",
+        ),
+        FormField(
+            name="clinic_name",
+            label="Anganwadi / Clinic Name",
+            question_prompt="Aapke Anganwadi ya clinic ka naam kya hai?",
+            field_type="text",
+            max_retries=1,
+            on_fail="skip",
+            min_length=2,
+        ),
+        FormField(
+            name="pregnant",
+            label="Pregnant?",
+            question_prompt="Kya aap abhi garbhvati hain?",
+            field_type="boolean",
+            max_retries=2,
+            on_fail="end",
+        ),
+        FormField(
+            name="gestational_age",
+            label="Gestational Age (months)",
+            question_prompt="Aapko garbhvati hue kitne mahine hue hain?",
+            field_type="integer",
+            condition={"field": "pregnant", "equals": True},
+            min_value=1,
+            max_value=10,
+            max_retries=2,
+            on_fail="end",
+        ),
+        FormField(
+            name="child_name",
+            label="Child's Name",
+            question_prompt="Aapke bachche ka naam kya hai?",
+            field_type="text",
+            condition={"field": "pregnant", "equals": False},
+            min_length=2,
+            max_retries=1,
+            on_fail="end",
+        ),
+        FormField(
+            name="child_dob",
+            label="Child's Date of Birth",
+            question_prompt="Aapke bachche ki janm tithi kya hai?",
+            field_type="date",
+            condition={"field": "pregnant", "equals": False},
+            must_be_past=True,
+            max_retries=2,
+            on_fail="end",
+        ),
+        FormField(
+            name="phone_linked_to_clinic",
+            label="Phone linked to clinic?",
+            question_prompt="Kya jis number se aap baat kar rahi hain, woh clinic mein darj hai?",
+            field_type="boolean",
+            max_retries=2,
+            on_fail="skip",
+        ),
+        FormField(
+            name="number_linked",
+            label="Number linked to clinic",
+            question_prompt="Clinic mein darj das ankon ka phone number batayein.",
+            field_type="phone",
+            condition={"field": "phone_linked_to_clinic", "equals": False},
+            exact_digits=10,
+            max_retries=2,
+            on_fail="skip",
+        ),
+        FormField(
+            name="phone_linked_to_whatsapp",
+            label="Phone linked to WhatsApp?",
+            question_prompt="Kya yahi number WhatsApp par bhi chalta hai?",
+            field_type="boolean",
+            max_retries=2,
+            on_fail="skip",
+        ),
+        FormField(
+            name="whatsapp_number",
+            label="WhatsApp Number",
+            question_prompt="Apna das ankon ka WhatsApp number batayein.",
+            field_type="phone",
+            condition={"field": "phone_linked_to_whatsapp", "equals": False},
+            exact_digits=10,
+            max_retries=2,
+            on_fail="skip",
+        ),
+        FormField(
+            name="aadhaar_last_4",
+            label="Aadhaar Last 4 Digits",
+            question_prompt="Kripya apne Aadhaar card ke aakhri char ank batayein.",
+            field_type="digits",
+            exact_digits=4,
+            max_retries=2,
+            on_fail="skip",
+        ),
+    ]
+    return FormSchema(
+        title="ARMMAN Maternal & Child Health Enrollment (FormBharo)",
+        language="hi",
+        opening_greeting=(
+            "Namaste! Yeh ek muft maatru aur shishu swasthya seva ki automated call hai. "
+            "Aapki di gayi saari jaankari surakshit rahegi. Kripya apna poora naam batayein."
+        ),
+        completion_script="Jaankari dene ke liye dhanyavaad. Hum aapko jald hi seva se jod denge.",
+        incomplete_script=(
+            "Maaf kijiye, abhi aapki jaankari darj nahi ho saki, isliye call samapt ho rahi hai. Dhanyavaad."
+        ),
+        fields=fields,
+    )
+
+
+def load_form_schema_from_file(path: Path) -> FormSchema:
+    """Load and normalize a user-supplied JSON form schema."""
+    raw = json.loads(path.read_text(encoding="utf-8"))
+    if not isinstance(raw, dict):
+        raise ValueError("Form schema JSON must be a JSON object.")
+    schema = FormSchema.from_dict(raw)
+    if not schema.fields:
+        raise ValueError("Form schema JSON must contain at least one field in 'fields'.")
+    return schema
+
+
+def _validate_text(field: FormField, raw: Any) -> tuple[bool, Any, str | None]:
+    text = re.sub(r"\s+", " ", str(raw or "")).strip()
+    if text.lower() in _PLACEHOLDER_WORDS:
+        return False, None, f"{field.label} was empty or missing."
+    if len(text) < field.min_length:
+        return False, None, f"{field.label} must be at least {field.min_length} characters."
+    return True, text, None
+
+
+def _validate_integer(field: FormField, raw: Any) -> tuple[bool, Any, str | None]:
+    if isinstance(raw, bool):
+        return False, None, f"{field.label} must be a number."
+    parsed: int | None = None
+    if isinstance(raw, (int, float)):
+        parsed = int(round(raw))
+    else:
+        raw_str = str(raw or "").strip().lower()
+        match = re.search(r"-?\d+", raw_str)
+        if match:
+            parsed = int(match.group(0))
+        else:
+            for token in re.findall(r"[a-z]+", raw_str):
+                if token in _NUMBER_WORDS:
+                    parsed = _NUMBER_WORDS[token]
+                    break
+    if parsed is None:
+        return False, None, f"{field.label} must be a valid integer."
+    if field.min_value is not None and parsed < field.min_value:
+        return False, None, f"{field.label} must be at least {field.min_value}."
+    if field.max_value is not None and parsed > field.max_value:
+        return False, None, f"{field.label} must be at most {field.max_value}."
+    return True, parsed, None
+
+
+def _validate_boolean(field: FormField, raw: Any) -> tuple[bool, Any, str | None]:
+    if isinstance(raw, bool):
+        return True, raw, None
+    norm = re.sub(r"[^\w\s]", "", str(raw or "").strip().lower())
+    if norm in _TRUE_WORDS:
+        return True, True, None
+    if norm in _FALSE_WORDS:
+        return True, False, None
+    return False, None, f"Could not determine yes or no for {field.label}."
+
+
+def _validate_phone(field: FormField, raw: Any) -> tuple[bool, Any, str | None]:
+    digits = re.sub(r"\D", "", str(raw or ""))
+    if len(digits) == 12 and digits.startswith("91"):
+        digits = digits[2:]
+    elif len(digits) == 11 and digits.startswith("0"):
+        digits = digits[1:]
+    expected = field.exact_digits or 10
+    if len(digits) != expected:
+        return False, None, f"{field.label} must contain {expected} digits (got {len(digits)})."
+    return True, digits, None
+
+
+def _validate_digits(field: FormField, raw: Any) -> tuple[bool, Any, str | None]:
+    digits = re.sub(r"\D", "", str(raw or ""))
+    expected = field.exact_digits or 4
+    if len(digits) != expected:
+        return False, None, f"{field.label} must contain exactly {expected} digits (got {len(digits)})."
+    return True, digits, None
+
+
+def _validate_date(field: FormField, raw: Any) -> tuple[bool, Any, str | None]:
+    text = str(raw or "").strip()
+    if not text or text.lower() in _PLACEHOLDER_WORDS:
+        return False, None, f"{field.label} is missing."
+    cleaned = re.sub(r"(\d+)(st|nd|rd|th)\b", r"\1", text, flags=re.IGNORECASE).strip()
+    parsed_date: date | None = None
+    for fmt in ("%d-%m-%Y", "%d/%m/%Y", "%Y-%m-%d", "%Y/%m/%d", "%d %b %Y", "%d %B %Y", "%b %d %Y", "%B %d %Y"):
+        try:
+            parsed_date = datetime.strptime(cleaned, fmt).date()
+            break
+        except ValueError:
+            continue
+    if parsed_date is None:
+        return False, None, f"{field.label} could not be parsed as a valid date (use DD-MM-YYYY)."
+    if field.must_be_past and parsed_date > date.today():
+        return False, None, f"{field.label} cannot be in the future."
+    return True, parsed_date.strftime("%d-%m-%Y"), None
+
+
+def _validate_categorical(field: FormField, raw: Any) -> tuple[bool, Any, str | None]:
+    if not field.options:
+        return _validate_text(field, raw)
+    if isinstance(raw, (int, float)) and not isinstance(raw, bool):
+        idx = int(raw)
+        if 0 <= idx < len(field.options):
+            return True, field.options[idx], None
+        return False, None, f"{field.label} index {idx} is out of range."
+    text = str(raw or "").strip()
+    if text.isdigit():
+        idx = int(text)
+        if 0 <= idx < len(field.options):
+            return True, field.options[idx], None
+    lowered = text.lower()
+    for opt in field.options:
+        if lowered == opt.lower() or lowered in opt.lower() or opt.lower() in lowered:
+            return True, opt, None
+    return False, None, f"{field.label} must match one of: {', '.join(field.options)}."
+
+
+_FIELD_VALIDATORS = {
+    "text": _validate_text,
+    "integer": _validate_integer,
+    "boolean": _validate_boolean,
+    "phone": _validate_phone,
+    "digits": _validate_digits,
+    "date": _validate_date,
+    "categorical": _validate_categorical,
+}
+
+
+def validate_field_value(field: FormField, raw_value: Any) -> tuple[bool, Any, str | None]:
+    """Validate and normalize an extracted value against field-specific deterministic guards."""
+    if raw_value is None:
+        return False, None, f"{field.label} was not provided."
+    validator = _FIELD_VALIDATORS.get(field.field_type, _validate_text)
+    return validator(field, raw_value)
+
+
+@dataclass
+class FlowDecision:
+    """Output of the deterministic rule-based validation & flow-control layer."""
+
+    action: str  # "ask_field" | "retry_field" | "end_complete" | "end_incomplete"
+    target_field: FormField | None = None
+    validation_error: str | None = None
+    progress_note: str | None = None
+    captured_this_turn: dict[str, Any] = field(default_factory=dict)
+    skipped_this_turn: list[str] = field(default_factory=list)
+
+
+class FormStateManager:
+    """
+    Single source of truth for FormBharo form state, field validation, retry budgets,
+    conditional branch activation, and deterministic next-question selection.
+    """
+
+    def __init__(self, schema: FormSchema) -> None:
+        self.schema = schema
+        self._fields_by_name = {f.name: f for f in schema.fields}
+        self.values: dict[str, Any] = {}
+        self.statuses: dict[str, str] = {f.name: "pending" for f in schema.fields}
+        self.retries: dict[str, int] = {f.name: 0 for f in schema.fields}
+        self.current_field_name: str | None = schema.fields[0].name if schema.fields else None
+        self.outcome: str = "in_progress"
+        self._sync_conditional_branches()
+
+    def is_field_active(self, field: FormField) -> bool:
+        if not field.condition:
+            return True
+        parent_name = str(field.condition["field"])
+        expected = field.condition["equals"]
+        if parent_name in self.values:
+            return self.values[parent_name] == expected
+        # If parent was permanently skipped, conditional child branch cannot activate
+        if self.statuses.get(parent_name, "").startswith("skipped"):
+            return False
+        # Otherwise parent is still pending; child isn't active until parent resolves
+        return False
+
+    def _is_condition_definitely_false(self, field: FormField) -> bool:
+        if not field.condition:
+            return False
+        parent_name = str(field.condition["field"])
+        expected = field.condition["equals"]
+        if parent_name in self.values:
+            return self.values[parent_name] != expected
+        return self.statuses.get(parent_name, "").startswith("skipped")
+
+    def _sync_conditional_branches(self) -> None:
+        for f in self.schema.fields:
+            if not f.condition:
+                continue
+            if self._is_condition_definitely_false(f):
+                self.values.pop(f.name, None)
+                self.statuses[f.name] = "skipped_inactive"
+            elif self.is_field_active(f) and self.statuses[f.name] == "skipped_inactive":
+                self.statuses[f.name] = "pending"
+
+    def pending_active_fields(self) -> list[FormField]:
+        return [
+            f
+            for f in self.schema.fields
+            if self.statuses.get(f.name) == "pending" and not self._is_condition_definitely_false(f)
+        ]
+
+    def active_question_candidates(self) -> list[FormField]:
+        """Fields currently eligible to be asked or pre-captured."""
+        return [
+            f
+            for f in self.schema.fields
+            if self.statuses.get(f.name) == "pending" and self.is_field_active(f)
+        ]
+
+    def _build_progress_note(self, remaining_count: int) -> str | None:
+        is_hi = self.schema.language == "hi"
+        if remaining_count == 3:
+            return "Ab sirf teen sawal bache hain." if is_hi else "Only 3 questions left."
+        if remaining_count == 1:
+            return "Yeh aakhri sawal hai." if is_hi else "This is the last question."
+        return None
+
+    def _consume_retry_or_fail(
+        self,
+        target: FormField,
+        err_msg: str,
+        captured_this_turn: dict[str, Any],
+        skipped_this_turn: list[str],
+    ) -> FlowDecision | None:
+        self.retries[target.name] += 1
+        if self.retries[target.name] <= target.max_retries:
+            self.current_field_name = target.name
+            return FlowDecision(
+                action="retry_field",
+                target_field=target,
+                validation_error=err_msg,
+                captured_this_turn=captured_this_turn,
+                skipped_this_turn=skipped_this_turn,
+            )
+        if target.on_fail == "skip":
+            self.statuses[target.name] = "skipped_max_retries"
+            skipped_this_turn.append(target.name)
+            self._sync_conditional_branches()
+            return None
+        self.outcome = "incomplete"
+        self.current_field_name = None
+        return FlowDecision(
+            action="end_incomplete",
+            validation_error=err_msg,
+            captured_this_turn=captured_this_turn,
+            skipped_this_turn=skipped_this_turn,
+        )
+
+    def apply_extraction(
+        self,
+        extracted: dict[str, Any] | None,
+        skip_fields: list[str] | None = None,
+    ) -> FlowDecision:
+        extracted = extracted or {}
+        skip_set = {str(s).strip() for s in (skip_fields or []) if str(s).strip()}
+        captured_this_turn: dict[str, Any] = {}
+        skipped_this_turn: list[str] = []
+        errors_by_field: dict[str, str] = {}
+
+        # Apply extracted values in schema order so parent conditions resolve before child branches
+        for f in self.schema.fields:
+            if f.name in extracted and extracted[f.name] is not None:
+                if self._is_condition_definitely_false(f):
+                    continue
+                ok, norm_val, err = validate_field_value(f, extracted[f.name])
+                if ok:
+                    self.values[f.name] = norm_val
+                    self.statuses[f.name] = "captured"
+                    self.retries[f.name] = 0
+                    captured_this_turn[f.name] = norm_val
+                    self._sync_conditional_branches()
+                else:
+                    errors_by_field[f.name] = err or f"Invalid value for {f.label}."
+
+        # Handle explicit user skip/decline on optional fields without burning retries
+        for f in self.schema.fields:
+            if f.name in skip_set and self.statuses.get(f.name) == "pending":
+                if f.on_fail == "skip":
+                    self.statuses[f.name] = "skipped_by_user"
+                    skipped_this_turn.append(f.name)
+                    self._sync_conditional_branches()
+                elif f.name not in errors_by_field:
+                    errors_by_field[f.name] = f"{f.label} is required to complete the form."
+
+        # Check current target field status & retry/skip/end budget
+        if self.current_field_name and self.current_field_name in self._fields_by_name:
+            cur = self._fields_by_name[self.current_field_name]
+            if self.statuses.get(cur.name) == "pending" and not self._is_condition_definitely_false(cur):
+                err_msg = errors_by_field.get(cur.name) or f"Please provide a valid value for {cur.label}."
+                decision = self._consume_retry_or_fail(
+                    cur, err_msg, captured_this_turn, skipped_this_turn
+                )
+                if decision is not None:
+                    return decision
+
+        # Advance to next pending active field (also catching pre-answered validation failures)
+        while True:
+            next_candidates = self.active_question_candidates()
+            if not next_candidates:
+                self.outcome = "completed"
+                self.current_field_name = None
+                return FlowDecision(
+                    action="end_complete",
+                    captured_this_turn=captured_this_turn,
+                    skipped_this_turn=skipped_this_turn,
+                )
+
+            next_field = next_candidates[0]
+            if next_field.name in errors_by_field:
+                decision = self._consume_retry_or_fail(
+                    next_field,
+                    errors_by_field[next_field.name],
+                    captured_this_turn,
+                    skipped_this_turn,
+                )
+                if decision is not None:
+                    return decision
+                continue
+
+            self.current_field_name = next_field.name
+            remaining_active = len(self.pending_active_fields())
+            return FlowDecision(
+                action="ask_field",
+                target_field=next_field,
+                progress_note=self._build_progress_note(remaining_active),
+                captured_this_turn=captured_this_turn,
+                skipped_this_turn=skipped_this_turn,
+            )
+
+    def snapshot(self) -> dict[str, Any]:
+        return {
+            "values": dict(self.values),
+            "field_statuses": dict(self.statuses),
+            "retries": dict(self.retries),
+            "active_field": self.current_field_name,
+            "completed": self.outcome == "completed",
+            "outcome": self.outcome,
+        }
+
+
+class FormBharoAgentProcessor(FrameProcessor):
+    """
+    Implements FormBharo's hybrid two-LLM + deterministic rule-control loop:
+      1. EXTRACT LLM: extracts every answered field, skip signals, and a brief spoken
+         acknowledgement from the caller's turn + conversation history.
+      2. Rule-Based Layer (`FormStateManager`): validates fields, manages retries &
+         conditional branches, updates JSON `form_state`, and picks the next action.
+      3. REPLY LLM: streams one concise spoken question (or closing line) while
+         the acknowledgement already begins synthesizing in EdgeTTSProcessor.
+    """
+
+    def __init__(
+        self,
+        api_key: str,
+        schema: FormSchema,
+        state_manager: FormStateManager,
+        recorder: ConversationRecorder | None = None,
+        model: str = DEFAULT_GROQ_LLM_MODEL,
+    ) -> None:
+        super().__init__()
+        self._client = AsyncGroq(api_key=api_key)
+        self._schema = schema
+        self._state = state_manager
+        self._recorder = recorder
+        self._model = model
+
+    def _build_extract_prompt(self) -> str:
+        pending = [
+            f
+            for f in self._schema.fields
+            if self._state.statuses.get(f.name) == "pending"
+            and not self._state._is_condition_definitely_false(f)
+        ]
+        field_lines: list[str] = []
+        for f in pending:
+            extra = ""
+            if f.field_type == "categorical" and f.options:
+                opts = ", ".join(f"{idx}={opt}" for idx, opt in enumerate(f.options))
+                extra = f" | options(return integer index): [{opts}]"
+            elif f.field_type == "boolean":
+                extra = " | return JSON true or false"
+            elif f.field_type == "date":
+                extra = " | normalize to DD-MM-YYYY"
+            elif f.field_type in ("phone", "digits"):
+                extra = f" | return as a {f.exact_digits or 10}-digit JSON string preserving leading zeros"
+            field_lines.append(f'- "{f.name}" ({f.field_type}): {f.label}{extra}')
+
+        cur_field = self._state.current_field_name or "none"
+        lang_hint = "short natural Hindi/Hinglish (e.g. 'Theek hai.')" if self._schema.language == "hi" else "short natural English (e.g. 'Got it.')"
+        return (
+            "You are the EXTRACT module of a FormBharo voice form-filling agent.\n"
+            f"Form: {self._schema.title}\n"
+            f"Currently asked field: {cur_field}\n"
+            "Pending fields:\n"
+            + "\n".join(field_lines)
+            + "\n\nAnalyze the conversation and extract EVERY field answered in the caller's latest turn.\n"
+            "Return ONLY a JSON object with exact keys:\n"
+            '- "extracted": object mapping field_name -> extracted value (omit fields not answered).\n'
+            '- "skip_fields": array of optional field names the caller explicitly declined or said they do not know.\n'
+            f'- "acknowledgement": a 1-3 word {lang_hint} receipt without repeating any captured value back (or "" if retrying/unclear).\n'
+            "Never invent values that the caller did not say."
+        )
+
+    def _build_reply_prompt(self, decision: FlowDecision) -> str:
+        target = decision.target_field
+        assert target is not None
+        is_hi = self._schema.language == "hi"
+        lang_rule = (
+            "Write strictly in natural, easy-to-speak conversational Hindi (Devanagari or clear everyday Hinglish)."
+            if is_hi
+            else "Write strictly in natural, concise conversational English."
+        )
+        progress_line = f"\nInclude this progress note briefly first: {decision.progress_note}" if decision.progress_note else ""
+        retry_line = (
+            f"\nPrevious attempt failed validation ({decision.validation_error}). Politely ask again and clarify briefly."
+            if decision.action == "retry_field"
+            else ""
+        )
+        return (
+            "You are the REPLY module of a FormBharo voice agent.\n"
+            f"Target question to ask next (field '{target.name}'): {target.question_prompt}"
+            f"{progress_line}{retry_line}\n\n"
+            "STRICT RULES:\n"
+            f"- {lang_rule}\n"
+            "- Ask ONLY this single question in 1 short sentence.\n"
+            "- Do NOT include any acknowledgement (like 'Okay', 'Got it', 'Theek hai') — that is already handled.\n"
+            "- Do NOT repeat or echo the caller's previous answer back to them.\n"
+            "- Plain spoken text only: no markdown, no bullets, no emojis."
+        )
+
+    async def _run_extract(self, history: list[dict[str, Any]]) -> tuple[dict[str, Any], list[str], str]:
+        messages = [{"role": "system", "content": self._build_extract_prompt()}, *history]
+        try:
+            resp = await self._client.chat.completions.create(
+                model=self._model,
+                messages=messages,
+                temperature=0.0,
+                max_completion_tokens=300,
+                reasoning_effort="low",
+                response_format={"type": "json_object"},
+            )
+            raw = (resp.choices[0].message.content or "").strip()
+            raw = re.sub(r"^```(?:json)?\s*|\s*```$", "", raw, flags=re.IGNORECASE)
+            parsed = json.loads(raw)
+        except Exception as exc:
+            logger.warning(f"FormBharo EXTRACT error: {exc}")
+            return {}, [], ""
+
+        extracted = parsed.get("extracted", {})
+        if not isinstance(extracted, dict):
+            extracted = {}
+        skip_fields = parsed.get("skip_fields", [])
+        if not isinstance(skip_fields, list):
+            skip_fields = []
+        ack = clean_spoken_text(str(parsed.get("acknowledgement", "")))
+        return extracted, [str(s) for s in skip_fields], ack
+
+    async def process_frame(self, frame: Frame, direction: FrameDirection) -> None:
+        await super().process_frame(frame, direction)
+
+        if not isinstance(frame, LLMContextFrame):
+            await self.push_frame(frame, direction)
+            return
+
+        await self.push_frame(LLMFullResponseStartFrame())
+        try:
+            raw_msgs = frame.context.get_messages()
+            history = [
+                {"role": m["role"], "content": m["content"]}
+                for m in raw_msgs
+                if m.get("role") in ("user", "assistant") and str(m.get("content", "")).strip()
+            ][-20:]
+
+            extracted, skip_fields, ack = await self._run_extract(history)
+            decision = self._state.apply_extraction(extracted, skip_fields)
+
+            if self._recorder is not None:
+                self._recorder.update_form_state(self._state.snapshot())
+
+            if decision.captured_this_turn:
+                print(f"📋 Form Captured: {decision.captured_this_turn}", flush=True)
+            if decision.skipped_this_turn:
+                print(f"⏭️  Form Skipped:  {decision.skipped_this_turn}", flush=True)
+            if decision.action == "retry_field" and decision.target_field is not None:
+                r = self._state.retries[decision.target_field.name]
+                print(
+                    f"🔁 Form Retry ({r}/{decision.target_field.max_retries}) "
+                    f"[{decision.target_field.name}]: {decision.validation_error}",
+                    flush=True,
+                )
+
+            if decision.action == "end_complete":
+                await self.push_frame(
+                    LLMTextFrame(text=f"{self._schema.completion_script} {TASK_COMPLETE_TOKEN}")
+                )
+            elif decision.action == "end_incomplete":
+                await self.push_frame(
+                    LLMTextFrame(text=f"{self._schema.incomplete_script} {TASK_INCOMPLETE_TOKEN}")
+                )
+            else:
+                # Speak EXTRACT's short acknowledgement immediately while REPLY streams
+                if ack:
+                    if ack[-1] not in ".?!।":
+                        ack += "."
+                    await self.push_frame(LLMTextFrame(text=ack + " "))
+
+                reply_messages = [{"role": "system", "content": self._build_reply_prompt(decision)}, *history[-6:]]
+                stream = await self._client.chat.completions.create(
+                    model=self._model,
+                    messages=reply_messages,
+                    temperature=0.0,
+                    max_completion_tokens=180,
+                    reasoning_effort="low",
+                    stream=True,
+                )
+                emitted_any = False
+                async for chunk in stream:
+                    delta = chunk.choices[0].delta.content if chunk.choices else None
+                    if delta:
+                        emitted_any = True
+                        await self.push_frame(LLMTextFrame(text=delta))
+                if not emitted_any and decision.target_field is not None:
+                    await self.push_frame(LLMTextFrame(text=decision.target_field.question_prompt))
+        except Exception as exc:
+            logger.error(f"FormBharoAgentProcessor error: {exc}")
+            fallback = (
+                "Maaf kijiye, kripya apna jawab dobara batayein."
+                if self._schema.language == "hi"
+                else "Sorry, could you please repeat that?"
+            )
+            await self.push_frame(LLMTextFrame(text=fallback))
+        finally:
+            await self.push_frame(LLMFullResponseEndFrame())
 
 
 # ---------------------------------------------------------------------------
@@ -791,7 +1623,7 @@ class EdgeTTSProcessor(FrameProcessor):
 
         self._text_buffer = ""
         self._turn_spoken_sentences: list[str] = []
-        self._turn_task_complete = False
+        self._turn_end_status: str | None = None
         self._turn_first_sentence_sent = False
         self._turn_tts_started = False
 
@@ -873,8 +1705,10 @@ class EdgeTTSProcessor(FrameProcessor):
             self._drain_task = asyncio.create_task(self._drain_sentences())
 
     def _enqueue_sentence(self, raw_sentence: str) -> None:
-        if TASK_COMPLETE_TOKEN in raw_sentence:
-            self._turn_task_complete = True
+        if TASK_INCOMPLETE_TOKEN in raw_sentence:
+            self._turn_end_status = "incomplete"
+        elif TASK_COMPLETE_TOKEN in raw_sentence:
+            self._turn_end_status = "completed"
 
         cleaned = clean_spoken_text(raw_sentence)
         if not cleaned:
@@ -952,7 +1786,7 @@ class EdgeTTSProcessor(FrameProcessor):
         self._turn_spoken_sentences.clear()
         self._turn_first_sentence_sent = False
         self._turn_tts_started = False
-        self._turn_task_complete = False
+        self._turn_end_status = None
 
     async def process_frame(self, frame: Frame, direction: FrameDirection) -> None:
         await super().process_frame(frame, direction)
@@ -979,8 +1813,11 @@ class EdgeTTSProcessor(FrameProcessor):
 
         if isinstance(frame, LLMTextFrame):
             self._text_buffer += frame.text
+            if TASK_INCOMPLETE_TOKEN in self._text_buffer:
+                self._turn_end_status = "incomplete"
+                self._text_buffer = self._text_buffer.replace(TASK_INCOMPLETE_TOKEN, "")
             if TASK_COMPLETE_TOKEN in self._text_buffer:
-                self._turn_task_complete = True
+                self._turn_end_status = "completed"
                 self._text_buffer = self._text_buffer.replace(TASK_COMPLETE_TOKEN, "")
 
             for sentence in self._extract_complete_sentences():
@@ -1015,25 +1852,30 @@ class EdgeTTSProcessor(FrameProcessor):
                         metrics_ms=metrics_dict,
                     )
 
-            should_end = self._turn_task_complete
+            end_status = self._turn_end_status
             self._pending_sentences.clear()
             self._drain_task = None
             self._turn_queue = None
             self._turn_spoken_sentences.clear()
             self._turn_first_sentence_sent = False
             self._turn_tts_started = False
-            self._turn_task_complete = False
+            self._turn_end_status = None
             self._turn_metrics.reset()
 
             await self.push_frame(frame, direction)
 
             if self._recorder is not None and full_reply:
-                if should_end:
-                    self._recorder.set_status("completed")
+                if end_status is not None:
+                    self._recorder.set_status(end_status)
                 await self._recorder.save_async()
 
-            if should_end:
-                print("\n✅ Task complete! Wrapping up session...", flush=True)
+            if end_status is not None:
+                msg = (
+                    "\n✅ Form/task complete! Wrapping up session..."
+                    if end_status == "completed"
+                    else "\n⚠️  Required field retries exhausted. Ending session..."
+                )
+                print(msg, flush=True)
                 await self.push_frame(EndWorkerFrame(), FrameDirection.DOWNSTREAM)
             return
 
@@ -1131,33 +1973,57 @@ class PersonaSetup:
     opening_greeting: str
     checklist: list[str] = field(default_factory=list)
     recommended_voice: str = DEFAULT_ENGLISH_VOICE
+    mode: str = "chat"
+    form_schema: FormSchema | None = None
 
 
 async def generate_persona_setup(
     api_key: str,
     task_description: str,
     override_voice: str | None = None,
+    requested_mode: str = "auto",
 ) -> PersonaSetup:
     """
     Use Groq (openai/gpt-oss-20b) to convert the user's task/role description into:
-      1. A custom voice-optimized system instruction
-      2. A short natural opening greeting (for RAM pre-warming)
-      3. An optional background checklist of goals/questions to track
-      4. A recommended Edge TTS voice (en-IN-NeerjaNeural or hi-IN-SwaraNeural)
+      1. Execution mode ("form" for FormBharo EXTRACT->Validate->REPLY, or "chat" for open-ended)
+      2. A custom voice-optimized system instruction
+      3. A short natural opening greeting (for RAM pre-warming)
+      4. Either a structured FormSchema (fields + types + validation + conditions) or checklist
+      5. A recommended Edge TTS voice (en-IN-NeerjaNeural or hi-IN-SwaraNeural)
     """
     client = AsyncGroq(api_key=api_key)
 
+    mode_hint = (
+        f'Force "mode": "{requested_mode}".'
+        if requested_mode in ("form", "chat")
+        else (
+            'Set "mode": "form" when the task involves collecting structured details, orders, '
+            'intake/enrollment forms, bookings, or surveys; otherwise set "mode": "chat".'
+        )
+    )
+
     meta_prompt = (
-        "You configure real-time spoken voice AI agents. "
+        "You configure real-time spoken voice AI agents (inspired by FormBharo).\n"
+        f"{mode_hint}\n"
         "Given the user's task/role description, return ONLY a valid JSON object with keys:\n"
+        '- "mode": "form" or "chat".\n'
         '- "system_instruction": A concise persona prompt telling the assistant to stay strictly '
-        "in character for this task, guide the conversation naturally, and ask one question at a time.\n"
-        '- "opening_greeting": A natural 1-2 sentence spoken greeting to start the conversation '
-        "immediately (plain text only, no markdown, no emojis).\n"
-        '- "checklist": A JSON array of 2 to 5 short goal items or questions to track in the background '
-        "(or an empty array if open-ended).\n"
+        "in character for this task.\n"
+        '- "opening_greeting": A natural 1-2 sentence spoken greeting that ALSO asks the first '
+        "question when mode is 'form' (plain text only, no markdown, no emojis).\n"
+        '- "checklist": A JSON array of 2 to 5 short goal items or questions.\n'
         '- "recommended_voice": Either "hi-IN-SwaraNeural" if the task explicitly asks for Hindi '
         'or Hinglish, otherwise "en-IN-NeerjaNeural".\n'
+        '- "form_schema": Required when mode is "form" (else null): JSON object with:\n'
+        '  - "title": short title\n'
+        '  - "language": "hi" or "en"\n'
+        '  - "completion_script": polite closing line when all fields are captured\n'
+        '  - "incomplete_script": polite closing line if required retries exhaust\n'
+        '  - "fields": array of objects, each with:\n'
+        '      {"name": snake_case_key, "label": display_label, "question_prompt": spoken_question, '
+        '"field_type": one of ["text","integer","boolean","phone","digits","date","categorical"], '
+        '"max_retries": 1 or 2, "on_fail": "skip" or "end", '
+        '"options": array (only for categorical), "condition": {"field": parent_key, "equals": val} or null}\n'
         "Return strict JSON only."
     )
 
@@ -1168,18 +2034,18 @@ async def generate_persona_setup(
                 {"role": "system", "content": meta_prompt},
                 {"role": "user", "content": f"Task / Role Description:\n{task_description}"},
             ],
-            temperature=0.4,
-            max_completion_tokens=600,
+            temperature=0.3,
+            max_completion_tokens=1100,
             reasoning_effort="low",
             response_format={"type": "json_object"},
         )
         raw_content = (response.choices[0].message.content or "").strip()
-        # Strip accidental markdown fences if any
         raw_content = re.sub(r"^```(?:json)?\s*|\s*```$", "", raw_content, flags=re.IGNORECASE)
         parsed = json.loads(raw_content)
     except Exception as exc:
         logger.warning(f"Structured persona generation fallback triggered: {exc}")
         parsed = {
+            "mode": "chat",
             "system_instruction": f"You are a helpful voice assistant. Follow this role strictly: {task_description}",
             "opening_greeting": "Hello! I am ready to help you. How would you like to begin?",
             "checklist": [],
@@ -1193,12 +2059,34 @@ async def generate_persona_setup(
         "Hello! How can I help you today?"
     )
     raw_checklist = parsed.get("checklist", [])
-    checklist = [str(item).strip() for item in raw_checklist if str(item).strip()] if isinstance(raw_checklist, list) else []
+    checklist = (
+        [str(item).strip() for item in raw_checklist if str(item).strip()]
+        if isinstance(raw_checklist, list)
+        else []
+    )
 
     rec_voice = str(parsed.get("recommended_voice", DEFAULT_ENGLISH_VOICE)).strip()
     if rec_voice not in (DEFAULT_ENGLISH_VOICE, DEFAULT_HINDI_VOICE):
         rec_voice = DEFAULT_ENGLISH_VOICE
     final_voice = override_voice or rec_voice
+
+    resolved_mode = str(parsed.get("mode", "chat")).strip().lower()
+    if requested_mode in ("form", "chat"):
+        resolved_mode = requested_mode
+
+    form_schema: FormSchema | None = None
+    raw_schema = parsed.get("form_schema")
+    if resolved_mode == "form" and isinstance(raw_schema, dict):
+        raw_schema.setdefault("opening_greeting", opening_greeting)
+        raw_schema.setdefault("language", "hi" if final_voice.startswith("hi-") else "en")
+        candidate_schema = FormSchema.from_dict(raw_schema)
+        if candidate_schema.fields:
+            form_schema = candidate_schema
+            opening_greeting = candidate_schema.opening_greeting
+            if not checklist:
+                checklist = [f.label for f in candidate_schema.fields]
+    if form_schema is None:
+        resolved_mode = "chat"
 
     checklist_block = ""
     if checklist:
@@ -1224,6 +2112,8 @@ async def generate_persona_setup(
         opening_greeting=opening_greeting,
         checklist=checklist,
         recommended_voice=final_voice,
+        mode=resolved_mode,
+        form_schema=form_schema,
     )
 
 
@@ -1344,6 +2234,20 @@ async def run_self_check(input_device: int | None, output_device: int | None, vo
         assert not test_json_path.with_name(f".{test_json_path.name}.tmp").exists()
     print("[OK] ConversationRecorder atomic UTF-8 JSON export verified.")
 
+    # 6. FormBharo deterministic validation & branching check
+    fb_schema = build_formbharo_armman_schema()
+    fb_mgr = FormStateManager(fb_schema)
+    d1 = fb_mgr.apply_extraction({"name": "Sunita Devi", "district": 3})  # index 3 -> Mayurbhanj
+    assert d1.action == "ask_field" and d1.target_field is not None and d1.target_field.name == "clinic_name"
+    assert fb_mgr.values["district"] == "Mayurbhanj"
+    d2 = fb_mgr.apply_extraction({"clinic_name": "City Clinic", "pregnant": "yes", "gestational_age": "5 months"})
+    assert fb_mgr.values["pregnant"] is True and fb_mgr.values["gestational_age"] == 5
+    assert fb_mgr.statuses["child_name"] == "skipped_inactive"
+    assert d2.target_field is not None and d2.target_field.name == "phone_linked_to_clinic"
+    d3 = fb_mgr.apply_extraction({"phone_linked_to_clinic": False, "number_linked": "12345"})  # bad 5-digit phone -> retry
+    assert d3.action == "retry_field" and d3.target_field is not None and d3.target_field.name == "number_linked"
+    print("[OK] FormBharo 12-field schema, type normalization, branching, and validation verified.")
+
     print("=== All self-checks passed! ===\n")
     return 0
 
@@ -1425,35 +2329,68 @@ async def run_voice_agent(args: argparse.Namespace) -> int:
     input_device, output_device = resolve_audio_devices(
         args.input_device,
         args.output_device,
-        non_interactive=bool(args.task),
+        non_interactive=bool(args.task or args.preset or args.form),
     )
-
-    task_description = (args.task or "").strip()
-    if not task_description:
-        print("\nEnter the Task / Role Description for your voice agent")
-        print('Example: "Act as a Domino\'s order taker and ask for my pizza size and address"')
-        task_description = input("\n📝 Task / Role > ").strip()
-        if not task_description:
-            print("No task description entered. Exiting.")
-            return 0
 
     override_voice = args.voice or os.getenv("EDGE_TTS_VOICE", "").strip() or None
-    # Only treat env var as override if user explicitly passed --voice; otherwise allow Hindi auto-detect
     explicit_voice = args.voice
 
-    print("\n⚙️  Generating dynamic persona, opening greeting, and checklist via Groq...")
-    t_setup = time.monotonic()
-    persona = await generate_persona_setup(
-        api_key=api_key,
-        task_description=task_description,
-        override_voice=explicit_voice,
-    )
-    if explicit_voice is None and override_voice and persona.recommended_voice == DEFAULT_ENGLISH_VOICE:
-        persona.recommended_voice = override_voice
+    loaded_schema: FormSchema | None = None
+    if args.form:
+        loaded_schema = load_form_schema_from_file(Path(args.form).expanduser().resolve())
+        task_description = (args.task or loaded_schema.title).strip()
+    elif args.preset == "formbharo":
+        loaded_schema = build_formbharo_armman_schema()
+        task_description = (args.task or loaded_schema.title).strip()
+    else:
+        task_description = (args.task or "").strip()
+        if not task_description:
+            print("\nEnter the Task / Role Description for your voice agent")
+            print('Example: "Act as a Domino\'s order taker and ask for my pizza size and address"')
+            print('   Tip:  Pass --preset formbharo to run the 12-field Hindi maternal-health form.')
+            task_description = input("\n📝 Task / Role > ").strip()
+            if not task_description:
+                print("No task description entered. Exiting.")
+                return 0
 
-    voice = persona.recommended_voice
-    print(f"✅ Persona ready in {(time.monotonic() - t_setup) * 1000:.0f}ms | Voice: {voice}")
-    if persona.checklist:
+    if loaded_schema is not None:
+        rec_voice = DEFAULT_HINDI_VOICE if loaded_schema.language == "hi" else DEFAULT_ENGLISH_VOICE
+        voice = explicit_voice or override_voice or rec_voice
+        persona = PersonaSetup(
+            system_instruction=(
+                f"FormBharo hybrid structured form agent for: {loaded_schema.title}. "
+                "Uses EXTRACT LLM -> deterministic rule-based validation/branching -> REPLY LLM."
+            ),
+            opening_greeting=loaded_schema.opening_greeting,
+            checklist=[f.label for f in loaded_schema.fields],
+            recommended_voice=voice,
+            mode="formbharo" if args.preset == "formbharo" else "form",
+            form_schema=loaded_schema,
+        )
+        print(f"\n📋 Loaded FormBharo Schema: {loaded_schema.title} ({len(loaded_schema.fields)} fields) | Voice: {voice}")
+    else:
+        print("\n⚙️  Generating dynamic persona, opening greeting, and checklist via Groq...")
+        t_setup = time.monotonic()
+        persona = await generate_persona_setup(
+            api_key=api_key,
+            task_description=task_description,
+            override_voice=explicit_voice,
+            requested_mode=args.mode,
+        )
+        if explicit_voice is None and override_voice and persona.recommended_voice == DEFAULT_ENGLISH_VOICE:
+            persona.recommended_voice = override_voice
+        voice = persona.recommended_voice
+        print(
+            f"✅ Persona ready in {(time.monotonic() - t_setup) * 1000:.0f}ms "
+            f"| Mode: {persona.mode} | Voice: {voice}"
+        )
+
+    if persona.form_schema is not None:
+        print("📋 Form Fields (EXTRACT -> Rule-Based Validator -> REPLY):")
+        for i, f in enumerate(persona.form_schema.fields, 1):
+            cond_tag = f" [if {f.condition['field']}={f.condition['equals']}]" if f.condition else ""
+            print(f"   {i}. {f.label} ({f.field_type}, on_fail={f.on_fail}){cond_tag}")
+    elif persona.checklist:
         print("📋 Background Checklist:")
         for i, item in enumerate(persona.checklist, 1):
             print(f"   {i}. {item}")
@@ -1477,6 +2414,8 @@ async def run_voice_agent(args: argparse.Namespace) -> int:
     else:
         stt_language = Language.EN
 
+    form_manager = FormStateManager(persona.form_schema) if persona.form_schema is not None else None
+
     session_id = datetime.now().strftime("%Y%m%d_%H%M%S")
     save_path = resolve_save_path(args.save_json, args.no_save, session_id)
     recorder: ConversationRecorder | None = None
@@ -1489,7 +2428,11 @@ async def run_voice_agent(args: argparse.Namespace) -> int:
             checklist=persona.checklist,
             voice=voice,
             language=str(stt_language.value if hasattr(stt_language, "value") else stt_language),
+            mode=persona.mode,
+            form_schema=persona.form_schema.to_dict() if persona.form_schema is not None else None,
         )
+        if form_manager is not None:
+            recorder.update_form_state(form_manager.snapshot())
         print(f"💾 JSON Log: {save_path}")
 
     echo_gate = EchoGate(cooldown_secs=ECHO_COOLDOWN_SECS)
@@ -1517,13 +2460,22 @@ async def run_voice_agent(args: argparse.Namespace) -> int:
         ),
     )
 
-    llm = GroqLLMService(
-        api_key=api_key,
-        settings=GroqLLMService.Settings(
+    if form_manager is not None and persona.form_schema is not None:
+        llm_processor: FrameProcessor = FormBharoAgentProcessor(
+            api_key=api_key,
+            schema=persona.form_schema,
+            state_manager=form_manager,
+            recorder=recorder,
             model=DEFAULT_GROQ_LLM_MODEL,
-            reasoning_effort="low",
-        ),
-    )
+        )
+    else:
+        llm_processor = GroqLLMService(
+            api_key=api_key,
+            settings=GroqLLMService.Settings(
+                model=DEFAULT_GROQ_LLM_MODEL,
+                reasoning_effort="low",
+            ),
+        )
 
     tts = EdgeTTSProcessor(
         voice=voice,
@@ -1575,7 +2527,7 @@ async def run_voice_agent(args: argparse.Namespace) -> int:
             stt,
             transcript_controller,
             context_aggregator.user(),
-            llm,
+            llm_processor,
             tts,
             transport.output(),
             context_aggregator.assistant(),
@@ -1656,6 +2608,24 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="Task or role description for the agent (prompted interactively if omitted).",
     )
     parser.add_argument(
+        "--preset",
+        choices=("formbharo",),
+        default=None,
+        help="Run a built-in FormBharo workflow preset (e.g. 'formbharo' 12-field ARMMAN Hindi form).",
+    )
+    parser.add_argument(
+        "--form",
+        type=str,
+        default=None,
+        help="Path to a custom JSON form schema for FormBharo hybrid extraction + validation.",
+    )
+    parser.add_argument(
+        "--mode",
+        choices=("auto", "form", "chat"),
+        default="auto",
+        help="Agent mode: 'auto' detects form vs chat from --task; 'form' enforces FormBharo EXTRACT->Validate->REPLY.",
+    )
+    parser.add_argument(
         "--voice",
         type=str,
         default=None,
@@ -1690,6 +2660,23 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="Run audio device, Silero VAD, in-memory Edge TTS, and EchoGate self-tests and exit.",
     )
     parser.add_argument(
+        "--ui",
+        action="store_true",
+        help="Launch the Ana & FormBharo Voice Studio Web UI (http://127.0.0.1:8000).",
+    )
+    parser.add_argument(
+        "--host",
+        type=str,
+        default="127.0.0.1",
+        help="Host address for --ui server (default: 127.0.0.1).",
+    )
+    parser.add_argument(
+        "--port",
+        type=int,
+        default=8000,
+        help="Port for --ui server (default: 8000).",
+    )
+    parser.add_argument(
         "--save-json",
         type=str,
         default=None,
@@ -1717,6 +2704,12 @@ def main() -> int:
 
     if args.list_devices:
         list_audio_devices()
+        return 0
+
+    if args.ui:
+        from web_app import run_web_server
+        print(f"\n🌐 Starting Ana & FormBharo Voice Studio at http://{args.host}:{args.port}/\n")
+        run_web_server(host=args.host, port=args.port)
         return 0
 
     if args.check:
